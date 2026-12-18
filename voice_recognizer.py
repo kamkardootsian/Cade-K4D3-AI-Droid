@@ -16,8 +16,10 @@ CHANNELS = 1
 
 MODEL_NAME = "tiny"  # or "base.en" etc. if Pi 5 can handle it
 
-# Audio device; set to an index from sd.query_devices() if needed
-INPUT_DEVICE_INDEX = 0  # e.g. 2
+# Audio device: echo-cancelled PipeWire mic if set up, else raw WM8960 (index 0).
+# See audio_config.py / setup_echo_cancel.sh.
+from audio_config import INPUT_DEVICE, AEC_ACTIVE
+INPUT_DEVICE_INDEX = INPUT_DEVICE
 
 # VAD-ish settings
 BLOCK_DURATION = 0.1       # seconds per audio chunk (smaller = faster end-of-speech detection)
@@ -276,11 +278,10 @@ def transcribe(audio: np.ndarray) -> str:
 # interrupting when it's clearly louder than the expected echo, for a
 # sustained moment.
 
-# OFF by default: on the Pi the speaker reaches the mic at ~0.4-0.65 RMS while
-# a voice is ~0.04-0.09, so Cade's own speech always looked like an
-# interruption and it cut itself off. Re-enable only with echo cancellation
-# (or a much quieter speaker / directional mic).
-BARGE_IN_ENABLED = False
+# Only with echo cancellation: on the raw mic the speaker reaches it at
+# ~0.4-0.65 RMS while a voice is ~0.04-0.09, so Cade's own speech looked like
+# an interruption and it cut itself off. Run audio_check.py to measure.
+BARGE_IN_ENABLED = AEC_ACTIVE
 BARGE_BLOCK_S = 0.05        # mic analysis block
 BARGE_HOLD_S = 0.25         # need this much continuous "loud" audio to trigger
 BARGE_GRACE_S = 0.4         # ignore the first moments of playback (learn echo)

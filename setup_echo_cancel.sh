@@ -1,0 +1,97 @@
+#!/bin/bash
+#
+# setup_echo_cancel.sh
+#
+# Turns on PipeWire's WebRTC echo canceller for the WM8960 sound card, so
+# Cade's mic stops hearing Cade's own voice. Creates two virtual devices:
+#   echo-cancel-source : the cleaned-up mic   (Cade records from this)
+#   echo-cancel-sink   : the speaker it plays to (Cade plays through this)
+#
+# Run once as your normal user (NOT with sudo):   ./setup_echo_cancel.sh
+# Undo:                                            ./setup_echo_cancel.sh --remove
+
+set -e
+
+CONF_DIR="$HOME/.config/pipewire/pipewire.conf.d"
+CONF="$CONF_DIR/60-cade-echo-cancel.conf"
+
+restart_pipewire() {
+    systemctl --user restart pipewire pipewire-pulse wireplumber
+    sleep 3
+}
+
+if [ "$1" = "--remove" ]; then
+    rm -f "$CONF"
+    restart_pipewire
+    echo "Removed echo cancellation config. Cade will use the raw mic again."
+    exit 0
+fi
+
+if [ "$(id -u)" = "0" ]; then
+    echo "Run this as your normal user, not with sudo."
+    exit 1
+fi
+
+# Remove any previous config first, so we detect the *real* devices
+rm -f "$CONF"
+restart_pipewire
+
+SINK=$(pactl list short sinks | awk 'tolower($2) ~ /wm8960/ {print $2; exit}')
+SOURCE=$(pactl list short sources | awk 'tolower($2) ~ /wm8960/ && $2 !~ /monitor/ {print $2; exit}')
+
+if [ -z "$SINK" ] || [ -z "$SOURCE" ]; then
+    echo "Couldn't find the WM8960 in PipeWire. Here's what PipeWire sees:"
+    echo "--- sinks ---";   pactl list short sinks
+    echo "--- sources ---"; pactl list short sources
+    exit 1
+fi
+
+echo "Speaker: $SINK"
+echo "Mic:     $SOURCE"
+
+mkdir -p "$CONF_DIR"
+cat > "$CONF" <<EOF
+# Created by Cade's setup_echo_cancel.sh
+context.modules = [
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name = aec/libspa-aec-webrtc
+      aec.args = {
+        webrtc.high_pass_filter  = true
+        webrtc.noise_suppression = true
+        webrtc.gain_control      = false
+        webrtc.extended_filter   = true
+        webrtc.delay_agnostic    = true
+      }
+      capture.props  = { node.name = "cade-aec-capture"  target.object = "$SOURCE" node.passive = true }
+      source.props   = { node.name = "echo-cancel-source" node.description = "Cade echo-cancelled mic" }
+      sink.props     = { node.name = "echo-cancel-sink"   node.description = "Cade echo-cancelled speaker" }
+      playback.props = { node.name = "cade-aec-playback" target.object = "$SINK" node.passive = true }
+    }
+  }
+]
+EOF
+
+restart_pipewire
+
+if pactl list short sources | grep -q echo-cancel-source && \
+   pactl list short sinks   | grep -q echo-cancel-sink; then
+    echo
+    echo "Echo cancellation is ON."
+    echo "Next: python audio_check.py   (measures how well it works)"
+else
+    echo
+    echo "PipeWire didn't create the echo-cancel devices. Recent PipeWire logs:"
+    journalctl --user -u pipewire -n 30 --no-pager
+    exit 1
+fi
+
+# Help find how Cade auto-starts (it needs to run inside your user session
+# to reach PipeWire)
+echo
+echo "--- Looking for how Cade auto-starts ---"
+crontab -l 2>/dev/null | grep -iE "cade|droid" && echo "(found in crontab)"
+grep -rlsiE "cade|start_cade" "$HOME/.config/autostart" /etc/xdg/autostart /etc/rc.local \
+    "$HOME/.config/systemd/user" "$HOME/.config/lxsession" "$HOME/.config/wayfire.ini" \
+    "$HOME/.config/labwc" /etc/systemd/system 2>/dev/null || true
+systemctl --user list-units --type=service --all 2>/dev/null | grep -iE "cade|droid|k4" || true

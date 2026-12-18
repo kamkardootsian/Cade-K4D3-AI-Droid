@@ -39,6 +39,8 @@ import numpy as np
 
 from openai import OpenAI
 
+from audio_config import APLAY_DEVICE_ARGS
+
 # ---------- CONFIG ----------
 
 OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
@@ -54,7 +56,7 @@ PCM_CHANNELS = 1
 # aplay reading raw PCM from stdin. Add "-D", "plughw:2,0" if you need a
 # specific card (your WM8960 looks like card 2 in start_cade.sh).
 APLAY_CMD = [
-    "aplay", "-q",
+    "aplay", "-q", *APLAY_DEVICE_ARGS,   # echo-cancel speaker if set up
     "-t", "raw",
     "-f", PCM_FORMAT,
     "-r", str(PCM_RATE),

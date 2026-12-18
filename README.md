@@ -263,3 +263,13 @@ Talk over Cade while it's speaking and it stops mid-sentence, records what you s
 💭 Thinking words
 
 If no real speech is ready within `FILLER_DELAY_S` (0.6 s), Cade plays a short filler ("Hmm.", "Let me see.") from the local cache: no extra API call, zero latency. Edit `FILLER_PHRASES` in cade_brain.py; set `FILLER_ENABLED = False` to disable.
+
+🔇 Echo cancellation (so Cade can be interrupted)
+
+The raw mic hears Cade's speaker ~10× louder than your voice, so barge-in is off unless echo cancellation is set up. PipeWire's WebRTC echo canceller (the same tech browsers and video calls use) subtracts Cade's own audio from the mic.
+
+1. `./setup_echo_cancel.sh` (once, as your normal user, not sudo) creates `echo-cancel-source` / `echo-cancel-sink`.
+2. `python audio_check.py` measures Cade's echo vs your voice (compare with `CADE_AEC=off python audio_check.py`).
+3. Start Cade: `audio_config.py` detects the echo-cancel devices automatically, records/plays through them, and enables barge-in.
+
+`CADE_AEC=off` forces the old raw-mic behaviour; `./setup_echo_cancel.sh --remove` undoes the setup. Speaker volume is `SPEAKER_VOLUME` in start_cade.sh.
