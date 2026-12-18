@@ -17,16 +17,20 @@ MODEL_NAME = "tiny.en"  # or "base.en" etc. if Pi 5 can handle it
 INPUT_DEVICE_INDEX = 0  # e.g. 2
 
 # VAD-ish settings
-BLOCK_DURATION = 0.2       # seconds per audio chunk
+BLOCK_DURATION = 0.1       # seconds per audio chunk (smaller = faster end-of-speech detection)
 SILENCE_THRESHOLD = 0.008   # RMS below this = "silence"
 MIN_SPEECH_DURATION = 0.5  # must have at least this much voiced audio
-TRAILING_SILENCE = 0.5     # stop after this much silence *after* speech
+TRAILING_SILENCE = 0.5     # stop after this much silence *after* speech (lower = snappier, but may cut you off mid-pause)
+PRE_ROLL = 0.3             # seconds of audio kept from *before* speech starts, so the first syllable isn't clipped
 MAX_RECORD_TIME = 15.0     # safety upper bound in seconds
 # ----------------------------
 
 print("[voice_recognizer] Loading Whisper model...")
 model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
 print("[voice_recognizer] Model loaded.")
+
+_WORKING_CONFIG = {}  # dev_index -> (sr, ch) that opened successfully last time
+
 
 def _open_input_stream_for_device(dev_index: int):
     """
@@ -37,6 +41,20 @@ def _open_input_stream_for_device(dev_index: int):
     # Common sane rates to try. Adjust or reorder if needed.
     candidate_rates = [48000, 16000, 44100]
     candidate_channels = [1, 2]
+
+    # Try the combo that worked last time first (skips failed open attempts)
+    cached = _WORKING_CONFIG.get(dev_index)
+    if cached:
+        sr, ch = cached
+        try:
+            with open(os.devnull, "w") as devnull, contextlib.redirect_stderr(devnull):
+                stream = sd.InputStream(
+                    device=dev_index, samplerate=sr, channels=ch,
+                    dtype="float32", blocksize=int(sr * BLOCK_DURATION),
+                )
+            return stream, sr, ch
+        except sd.PortAudioError:
+            _WORKING_CONFIG.pop(dev_index, None)
 
     last_error = None
 
@@ -53,6 +71,7 @@ def _open_input_stream_for_device(dev_index: int):
                         blocksize=block_size,
                     )
                 print(f"[record] Opened input device {dev_index} @ {sr} Hz, {ch}ch")
+                _WORKING_CONFIG[dev_index] = (sr, ch)
                 return stream, sr, ch
             except sd.PortAudioError as e:
                 last_error = e
@@ -112,6 +131,8 @@ def _record_until_silence() -> np.ndarray:
 
     block_size = int(device_sr * BLOCK_DURATION)
     chunks = []
+    from collections import deque
+    pre_roll = deque(maxlen=max(1, int(round(PRE_ROLL / BLOCK_DURATION))))
 
     speech_started = False
     start_time = time.time()
@@ -142,7 +163,10 @@ def _record_until_silence() -> np.ndarray:
                         speech_started = True
                         last_voice_time = time.time()
                         print("[record] Speech detected, recording...")
+                        chunks.extend(pre_roll)
                         chunks.append(mono)
+                    else:
+                        pre_roll.append(mono)
                 else:
                     chunks.append(mono)
 
@@ -207,6 +231,7 @@ def _transcribe_audio(audio: np.ndarray) -> str:
 )
 
 
+    segments = list(segments)  # generator: materialize so we can reuse it
     dt = time.time() - t0
     print(
         f"[whisper] Done in {dt:.2f}s. "

@@ -28,8 +28,11 @@ from vision_backend import describe_scene
 from voice_recognizer import listen_and_transcribe_auto
 from ai_backend import new_history, generate_response, generate_response_streaming
 
-from tts_backend import speak
+from tts_backend import speak, speak_cached, prewarm_cache, SpeechStream
 import subprocess
+import threading
+import queue
+import time
 import os
 import shutil
 import random
@@ -219,20 +222,184 @@ def is_shutdown(text: str) -> bool:
     return False
 
 def get_streamed_reply(history, user_text: str) -> str:
-    """
-    Convenience wrapper around generate_response_streaming:
-    - Iterates all chunks
-    - Concatenates them into one string
-    - Returns the full reply
+    """Collect a full streamed reply as one string (no speech)."""
+    return "".join(generate_response_streaming(history, user_text))
 
-    Right now we still call TTS once on the full reply, but this sets you up to
-    later stream chunks into a streaming TTS backend instead of buffering.
+
+# --------- REAL-TIME STREAMING: LLM tokens -> sentences -> TTS ---------
+
+# Fixed phrases are cached to disk so they play with ~zero latency.
+WAKE_REPLY = "I'm here. What can I do for you?"
+STANDBY_REPLY = "Okay, going into standby mode."
+
+_SENTENCE_END = re.compile(r'([.!?]+["\')\]]?)(\s+)')
+_SOFT_BREAK = re.compile(r'([,;:\u2014])(\s+)')
+FIRST_CHUNK_MIN_CHARS = 20   # speak the first clause early to cut latency
+CHUNK_MIN_CHARS = 40         # later chunks can be longer (fewer TTS calls)
+
+
+class SentenceChunker:
     """
-    full_reply = ""
-    for chunk in generate_response_streaming(history, user_text):
-        full_reply += chunk
-        # In the future: send `chunk` to a streaming TTS engine here
-    return full_reply
+    Accumulates streamed tokens and emits speakable chunks.
+
+    The first chunk is released at the first sentence end OR a comma/colon
+    after FIRST_CHUNK_MIN_CHARS, so Cade starts talking ASAP. Later chunks
+    are whole sentences (merged up to CHUNK_MIN_CHARS) so the voice keeps
+    natural prosody.
+    """
+
+    def __init__(self):
+        self.buf = ""
+        self.emitted_any = False
+
+    def feed(self, text: str) -> List[str]:
+        self.buf += text
+        out: List[str] = []
+        while True:
+            min_len = CHUNK_MIN_CHARS if self.emitted_any else FIRST_CHUNK_MIN_CHARS
+            cut = None
+            for m in _SENTENCE_END.finditer(self.buf):
+                if m.end(1) >= min_len or not self.emitted_any:
+                    cut = m.end(1)
+                    break
+            if cut is None and not self.emitted_any:
+                for m in _SOFT_BREAK.finditer(self.buf):
+                    if m.end(1) >= FIRST_CHUNK_MIN_CHARS:
+                        cut = m.end(1)
+                        break
+            if cut is None and "\n" in self.buf:
+                idx = self.buf.index("\n")
+                if self.buf[:idx].strip():
+                    cut = idx
+            if cut is None:
+                break
+            piece, self.buf = self.buf[:cut].strip(), self.buf[cut:].lstrip()
+            if piece:
+                out.append(piece)
+                self.emitted_any = True
+        return out
+
+    def flush(self) -> List[str]:
+        piece, self.buf = self.buf.strip(), ""
+        return [piece] if piece else []
+
+
+def stream_reply_and_speak(history, user_text: str, eye=None, original_user_text: str | None = None) -> str:
+    """
+    Stream the model's reply and speak it sentence-by-sentence while it is
+    still being generated.
+
+    - Peeks at the first line for the MODE header.
+    - MODE:CHAT (or no header): streams the text straight into TTS.
+    - MODE:ACT: buffers silently, then runs handle_action().
+    Returns the full raw reply text.
+    """
+    t0 = time.time()
+    raw = ""
+    mode = None            # None = undecided, "CHAT", "ACT"
+    pending = ""           # text received before the mode is decided
+    chunker = SentenceChunker()
+    speech = None
+    spoken_any = False
+
+    def start_speech():
+        nonlocal speech
+        if speech is None:
+            speech = SpeechStream(on_first_audio=(eye.speaking if eye else None))
+        return speech
+
+    first_token = True
+    for token in generate_response_streaming(history, user_text):
+        if first_token:
+            first_token = False
+            print(f"[llm] First token after {time.time() - t0:.2f}s")
+        raw += token
+
+        if mode is None:
+            pending += token
+            head = pending.lstrip()
+            upper = head.upper()
+            if upper.startswith("MODE:"):
+                if "\n" not in head:
+                    continue  # wait for the full header line
+                header, rest = head.split("\n", 1)
+                mode = "ACT" if header.upper().startswith("MODE:ACT") else "CHAT"
+                pending = rest
+            elif len(head) >= 5 or (head and not "MODE:".startswith(upper[:5])):
+                mode = "CHAT"   # model skipped the header; treat as chat
+            else:
+                continue
+            if mode == "CHAT":
+                token = pending
+                pending = ""
+            else:
+                continue
+
+        if mode == "CHAT":
+            for piece in chunker.feed(token):
+                start_speech().say(piece)
+                spoken_any = True
+                print(f"[speak] {piece}")
+
+    print(f"[llm] Reply complete after {time.time() - t0:.2f}s")
+
+    if mode == "ACT":
+        _, action, args, _ = parse_model_reply(raw)
+        print(f"[stream] MODE:ACT action={action} args={args}")
+        handle_action(action, args, history, original_user_text or user_text, eye)
+        return raw
+
+    # CHAT (or undecided with very short reply)
+    if mode is None and pending.strip() and not pending.strip().upper().startswith("MODE:"):
+        chunker.feed(pending)
+    for piece in chunker.flush():
+        start_speech().say(piece)
+        spoken_any = True
+        print(f"[speak] {piece}")
+
+    if not spoken_any:
+        start_speech().say("I'm not sure what to say.")
+
+    print(f"Cade: {raw}")
+    speech.finish()  # block until audio done so the mic doesn't hear Cade
+    return raw
+
+
+class AsyncEye:
+    """
+    Runs DroidEye animations on a background thread so SPI drawing never
+    delays the audio/LLM pipeline. Only the most recent request is kept.
+    """
+
+    def __init__(self, eye):
+        self._eye = eye
+        self._q: "queue.Queue" = queue.Queue(maxsize=1)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            name, args, kwargs = self._q.get()
+            try:
+                getattr(self._eye, name)(*args, **kwargs)
+            except Exception as e:
+                print(f"[eye] {name} failed: {e}")
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            item = (name, args, kwargs)
+            try:
+                self._q.put_nowait(item)
+            except queue.Full:
+                try:
+                    self._q.get_nowait()   # drop the stale request
+                except queue.Empty:
+                    pass
+                try:
+                    self._q.put_nowait(item)
+                except queue.Full:
+                    pass
+        return call
+
 
 def parse_model_reply(content: str):
     """
@@ -311,6 +478,8 @@ def handle_action(action: str | None,
     action_upper = action.upper()
     print(f"[handle_action] ACTION={action_upper}, ARGS={args}")
 
+    followup_prompt = None
+
     if action_upper == "CHECK_CODE":
         file_path = args.get("file", "cade_brain.py")
         try:
@@ -319,8 +488,6 @@ def handle_action(action: str | None,
                 tool_result = f"[CHECK_CODE] File not found: {file_path}"
             else:
                 code = path.read_text(encoding="utf-8", errors="ignore")
-                # You could summarize or analyze locally here;
-                # for now we just forward the code back to the model.
                 tool_result = (
                     f"Here is the current content of {file_path}:\n\n"
                     f"{code}"
@@ -328,20 +495,16 @@ def handle_action(action: str | None,
         except Exception as e:
             tool_result = f"[CHECK_CODE] Error reading {file_path}: {e}"
 
-        # Second call: give the model the tool result and ask it to respond to the user.
         followup_prompt = (
             "You previously requested ACTION:CHECK_CODE.\n"
             f"The file contents are below:\n\n{tool_result}\n\n"
             f"The user originally said: {user_text}\n\n"
             "Now respond to the user in CHAT mode."
         )
-        if eye:
-            eye.thinking()
-        followup_reply = get_streamed_reply(history, followup_prompt)
-        print(f"Cade (follow-up): {followup_reply}")
-        handle_model_reply(history, user_text, followup_reply, eye)
-        return
-    if action_upper == "SEE":
+
+    elif action_upper == "SEE":
+        # Let the user know we're working; the camera + vision call takes a moment.
+        speak_cached("One moment, let me look.")
         try:
             desc = describe_scene()
             tool_result = f"The camera sees: {desc}"
@@ -355,21 +518,20 @@ def handle_action(action: str | None,
             "Now respond to the user in CHAT mode, briefly."
         )
 
+    if followup_prompt is None:
+        fallback = f"I tried to perform an action called {action}, but I don't know how to handle that yet."
+        print(f"[handle_action] Unknown action '{action}', falling back to chat.")
+        if eye:
+            eye.speaking()
+        speak(fallback)
+        return
+
     if eye:
         eye.thinking()
+    # Stream the follow-up straight into speech
+    stream_reply_and_speak(history, followup_prompt, eye, original_user_text=user_text)
 
-    followup_reply = get_streamed_reply(history, followup_prompt)
-    print(f"Cade (follow-up): {followup_reply}")
-    handle_model_reply(history, user_text, followup_reply, eye)
-    return
 
-    # Unknown action: just tell the user we don't handle it yet.
-    fallback = f"I tried to perform an action called '{action}', but I don't know how to handle that yet."
-    print(f"[handle_action] Unknown action '{action}', falling back to chat.")
-    if eye:
-        eye.speaking()
-    speak(fallback)
-    
 def handle_model_reply(history,
                        user_text: str,
                        reply: str,
@@ -405,8 +567,8 @@ def cade_loop() -> None:
     eye = None
     if DroidEye is not None:
         try:
-            eye = DroidEye()
-            print("[eye] DroidEye initialized.")
+            eye = AsyncEye(DroidEye())
+            print("[eye] DroidEye initialized (async).")
             eye.idle()
         except Exception as e:
             print(f"[eye] Failed to init DroidEye: {e}")
@@ -418,6 +580,13 @@ def cade_loop() -> None:
     startup_sound = os.path.join(os.path.dirname(__file__), "windowsxpstartup.wav")
     print(f"[main] Startup sound path: {startup_sound}")
     play_sound(startup_sound)
+
+    # Pre-synthesize fixed phrases in the background so they play instantly.
+    threading.Thread(
+        target=prewarm_cache,
+        args=([WAKE_REPLY, STANDBY_REPLY, "One moment, let me look."],),
+        daemon=True,
+    ).start()
 
     while True:
         # -------- IDLE STATE --------
@@ -452,16 +621,13 @@ def cade_loop() -> None:
         if command:
             if eye:
                 eye.thinking()
-            # Stream the model response and join chunks
-            reply = get_streamed_reply(history, command)
-            handle_model_reply(history, command, reply, eye)
+            stream_reply_and_speak(history, command, eye)
         else:
-            # No explicit command after wake word
-            reply = "I'm here. What can I do for you?"
-            print(f"Cade: {reply}")
+            # No explicit command after wake word (cached -> instant)
+            print(f"Cade: {WAKE_REPLY}")
             if eye:
                 eye.speaking()
-            speak(reply)
+            speak_cached(WAKE_REPLY)
 
 
         # Back to active listening glow
@@ -492,7 +658,7 @@ def cade_loop() -> None:
                 print("Cade: Okay, shutting down. Thank you.")
                 if eye:
                     eye.standby()
-                speak("Okay, going into standby mode")
+                speak_cached(STANDBY_REPLY)
                 active = False
                 break
 
@@ -508,9 +674,8 @@ def cade_loop() -> None:
             if eye:
                 eye.thinking()
 
-            # Streamed reply
-            reply = get_streamed_reply(history, user_utterance)
-            handle_model_reply(history, user_utterance, reply, eye)
+            # Stream reply -> speech in real time
+            stream_reply_and_speak(history, user_utterance, eye)
 
             # Back to listening glow for next turn
             if eye:

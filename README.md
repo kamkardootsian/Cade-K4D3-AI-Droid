@@ -238,3 +238,17 @@ MIT (or whatever you decide)
 ⭐ Contributing
 
 Pull requests welcome — Cade is very modular and easy to extend.
+
+⚡ Real-Time Response Pipeline
+
+Cade now streams every stage so it starts talking while it is still thinking:
+
+1. Mic: 0.1 s blocks for faster end-of-speech detection, plus a 0.3 s pre-roll so your first syllable isn't clipped.
+2. LLM: tokens are streamed; the `MODE:` header is read from the first line, then chat text flows straight to speech (`MODE:ACT` replies are buffered and run as actions).
+3. Chunking: the first clause is spoken as soon as it's complete (~20 chars), later text in whole sentences.
+4. TTS: OpenAI TTS is requested as raw PCM with a streaming response and piped directly into `aplay`; the next sentence is synthesized while the current one plays.
+5. Fixed phrases ("I'm here…", "standby") are cached in `tts_cache/` and play instantly.
+6. The LCD eye animates on a background thread so it never delays audio.
+
+Latency is logged on every turn: `[llm] First token after …`, `[tts] First audio after …`.
+Tuning knobs: `TRAILING_SILENCE` / `PRE_ROLL` (voice_recognizer.py), `FIRST_CHUNK_MIN_CHARS` (cade_brain.py), `APLAY_CMD` device (tts_backend.py).
