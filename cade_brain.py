@@ -229,7 +229,7 @@ class SentenceChunker:
         out: List[str] = []
         while True:
             min_len = CHUNK_MIN_CHARS if self.emitted_any else FIRST_CHUNK_MIN_CHARS
-            if current_language() == "ja":
+            if has_japanese(self.buf):
                 min_len = max(6, min_len // 3)   # Japanese packs more per character
             cut = None
             for m in _SENTENCE_END.finditer(self.buf):
@@ -272,6 +272,31 @@ ALL_FILLERS = [p for lst in FILLER_PHRASES.values() for p in lst]
 
 def current_language() -> str:
     return getattr(voice_recognizer, "CURRENT_STT_LANGUAGE", "en") or "en"
+
+
+_JA_CHARS = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uff66-\uff9f]")
+
+
+def has_japanese(text: str) -> bool:
+    """True if the text contains hiragana, katakana or kanji."""
+    return bool(_JA_CHARS.search(text or ""))
+
+
+# Ways to switch Whisper back to English. While in Japanese mode Whisper
+# often writes English speech in katakana/Japanese, so cover those too.
+EN_SWITCH_PHRASES = [
+    "english mode", "switch to english", "speak english", "english please",
+    "in english", "back to english", "listen in english",
+    "英語でください", "英語にして", "英語モード", "英語に切り替え", "英語に戻",
+    "英語で話して", "英語でお願い", "英語で聞いて",
+    "えいごにして", "えいごでおねがい", "えいごモード",
+    "イングリッシュ",
+]
+
+
+def wants_english(utt: str) -> bool:
+    u = (utt or "").lower()
+    return any(p in u for p in EN_SWITCH_PHRASES)
 
 # Interruptions that mean "stop talking" rather than a new request
 STOP_PHRASES = {
@@ -332,7 +357,8 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
         with queue_lock:
             if speech.text_queued.is_set() or speech.stopped:
                 return
-            choices = [p for p in FILLER_PHRASES.get(current_language(), []) if cached_pcm(p)]
+            lang = "ja" if has_japanese(original_user_text or user_text) else "en"
+            choices = [p for p in FILLER_PHRASES.get(lang, []) if cached_pcm(p)]
             if not choices:
                 return
             phrase = random.choice(choices)
@@ -930,13 +956,7 @@ def cade_loop() -> None:
                 continue
 
             # Switch back to English if user speaks in Japanese
-            if any(x in utt for x in [
-                "英語でください",
-                "英語にして",
-                "英語モードにして",
-                "えいごにして",
-                "えいごでおねがい",
-            ]):
+            if current_language() != "en" and wants_english(utt):
                 set_stt_language("en")
                 speak_cached(EN_MODE_REPLY)
                 continue
