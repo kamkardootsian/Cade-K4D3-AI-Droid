@@ -162,8 +162,9 @@ class _Player:
         cmd = list(APLAY_CMD)
         cmd[cmd.index("-r") + 1] = str(rate)
         self.rate = rate
+        # bufsize=0: unbuffered, so nothing is left to flush into a dead pipe
         self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL
+            cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
         )
 
     def write(self, data: bytes) -> bool:
@@ -176,7 +177,7 @@ class _Player:
     def close(self, wait: bool = True) -> None:
         try:
             self.proc.stdin.close()
-        except Exception:
+        except Exception:  # BrokenPipeError if aplay already exited
             pass
         if wait:
             self.proc.wait()

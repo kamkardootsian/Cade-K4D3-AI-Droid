@@ -97,7 +97,7 @@ def quick_thinking_ack(eye=None):
     # speak(phrase)
  
  
-def play_sound(path: str) -> None:
+def play_sound(path: str):
     """
     Play a WAV file using aplay (most reliable on Raspberry Pi).
     aplay does NOT support MP3, so file must be .wav.
@@ -111,12 +111,13 @@ def play_sound(path: str) -> None:
         return
  
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["aplay", "-q", path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
         print(f"[play_sound] Playing {path} with aplay")
+        return proc
     except Exception as e:
         print(f"[play_sound] Failed to play {path}: {e}")
  
@@ -829,7 +830,7 @@ def cade_loop() -> None:
  
     startup_sound = os.path.join(os.path.dirname(__file__), "windowsxpstartup.wav")
     print(f"[main] Startup sound path: {startup_sound}")
-    play_sound(startup_sound)
+    startup_proc = play_sound(startup_sound)
 
     # Pre-synthesize fixed phrases in the background so they play instantly.
     threading.Thread(
@@ -839,6 +840,11 @@ def cade_loop() -> None:
         daemon=True,
     ).start()
  
+    # Don't start listening until the startup chime is over, or the mic
+    # records it and Whisper wastes ~15s transcribing it.
+    if startup_proc is not None:
+        startup_proc.wait()
+
     while True:
         # -------- IDLE STATE --------
         print("\n[STATE] IDLE waiting for wake word...")

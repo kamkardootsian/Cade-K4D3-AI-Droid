@@ -276,7 +276,11 @@ def transcribe(audio: np.ndarray) -> str:
 # interrupting when it's clearly louder than the expected echo, for a
 # sustained moment.
 
-BARGE_IN_ENABLED = True
+# OFF by default: on the Pi the speaker reaches the mic at ~0.4-0.65 RMS while
+# a voice is ~0.04-0.09, so Cade's own speech always looked like an
+# interruption and it cut itself off. Re-enable only with echo cancellation
+# (or a much quieter speaker / directional mic).
+BARGE_IN_ENABLED = False
 BARGE_BLOCK_S = 0.05        # mic analysis block
 BARGE_HOLD_S = 0.25         # need this much continuous "loud" audio to trigger
 BARGE_GRACE_S = 0.4         # ignore the first moments of playback (learn echo)
