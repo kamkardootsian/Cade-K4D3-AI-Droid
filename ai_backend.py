@@ -4,24 +4,31 @@
 # - Uses OpenAI API for responses
 # - Loads primary system prompt from cade_system_prompt.txt
 # - Maintains per-session chat history
-# - Provides a simple file-based long-term memory system
-#   via cade_memory.json and helper functions.
+# - Provides:
+#   - legacy auto-extracted long-term memory via cade_memory.json
+#   - explicit long-term factual memory via memory/long_term.json
 
 from __future__ import annotations
 
 import json
 import os
 import time
+import random
 from pathlib import Path
 from typing import List, Dict, Any, Iterator
-
+from datetime import datetime
 from openai import OpenAI
 
 # ---------- PATHS & CONFIG ----------
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROMPT_FILE = ROOT_DIR / "cade_system_prompt.txt"
+
+# Legacy auto-extracted memory store
 MEMORY_FILE = ROOT_DIR / "cade_memory.json"
+
+# New explicit long-term memory store
+MEMORY_PATH = ROOT_DIR / "memory" / "long_term.json"
 
 # Models
 CHAT_MODEL = "gpt-4.1-mini"       # main conversation model
@@ -29,7 +36,7 @@ SUMMARIZER_MODEL = "gpt-4.1-mini" # can be same or smaller
 
 # History / memory limits (tweak as you like)
 MAX_HISTORY_MESSAGES = 24   # per session (not counting system)
-MAX_MEMORY_ITEMS = 60       # total long-term memory chunks
+MAX_MEMORY_ITEMS = 60       # total legacy long-term memory chunks
 TARGET_MEMORY_ITEMS = 40    # after pruning/summarizing, aim for about this many
 
 # ---------- OPENAI CLIENT ----------
@@ -54,12 +61,106 @@ def _load_system_prompt() -> str:
         return PROMPT_FILE.read_text(encoding="utf-8").strip()
     # Fallback default if file missing
     return (
-        "You are K4D3 (“Cade”), a friendly, concise voice assistant. "
+        "You are K4D3 (Cade), a friendly, concise voice assistant. "
         "Keep replies short and natural, suitable for speaking aloud."
     )
 
+# ---------- NEW LONG-TERM MEMORY (memory/long_term.json) ----------
 
-# ---------- LONG-TERM MEMORY STORAGE ----------
+def load_long_term_memory(max_chars: int = 1500) -> str:
+    """
+    Returns a combined memory string (max_chars limit) from memory/long_term.json,
+    sorted by importance (desc).
+
+    File format:
+    {
+      "facts": [
+        {
+          "id": "owner_name",
+          "text": "The user's name is Sean.",
+          "created": "2025-11-23T12:00:00",
+          "importance": 10
+        },
+        ...
+      ]
+    }
+    """
+    if not MEMORY_PATH.exists():
+        return ""
+
+    try:
+        with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return ""
+
+    facts = data.get("facts", [])
+    if not isinstance(facts, list):
+        return ""
+
+    # Sort by importance (desc)
+    facts = sorted(facts, key=lambda f: -f.get("importance", 5))
+
+    buf: List[str] = []
+    total = 0
+
+    for f in facts:
+        t = str(f.get("text", "")).strip()
+        if not t:
+            continue
+        cost = len(t) + 2  # +2 for bullet/newline
+        if total + cost > max_chars:
+            break
+        buf.append("- " + t)
+        total += cost
+
+    return "\n".join(buf)
+
+
+def compress_memory(max_chars: int = 3000) -> None:
+    """
+    Keep the explicit long-term memory (memory/long_term.json) within a rough
+    character budget. Higher-importance facts are kept first.
+    """
+    if not MEMORY_PATH.exists():
+        return
+
+    try:
+        with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+
+    facts = data.get("facts", [])
+    if not isinstance(facts, list):
+        return
+
+    # Sort by importance (desc)
+    facts_sorted = sorted(facts, key=lambda f: -f.get("importance", 5))
+
+    kept: List[dict] = []
+    total = 0
+
+    for f in facts_sorted:
+        text = str(f.get("text", "")).strip()
+        if not text:
+            continue
+        cost = len(text) + 2
+        if total + cost > max_chars:
+            continue
+        kept.append(f)
+        total += cost
+
+    data["facts"] = kept
+    try:
+        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(MEMORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        # Don't crash Cade over memory compression trouble
+        pass
+
+# ---------- LEGACY AUTO-EXTRACTED MEMORY (cade_memory.json) ----------
 
 def _load_memory() -> List[MemoryItem]:
     if not MEMORY_FILE.exists():
@@ -91,24 +192,25 @@ def new_history() -> History:
     Create a fresh history for a new ACTIVE session.
 
     - Loads the base system prompt
-    - Loads long-term memory items from disk
+    - Loads unified explicit/auto long-term memory from memory/long_term.json
     - Injects them into a single system message
     """
     base_prompt = _load_system_prompt()
-    memories = _load_memory()
 
-    # Keep only the most recent N memories
-    memories_sorted = sorted(memories, key=lambda m: m.get("created_at", 0), reverse=True)
-    recent_memories = memories_sorted[:20]  # you can tweak this
+    # Explicit + auto facts (all live in memory/long_term.json)
+    long_term_text = load_long_term_memory()
 
-    memory_text = _memory_as_bullets(recent_memories)
+    if long_term_text:
+        combined_memory = long_term_text
+    else:
+        combined_memory = "No prior memories."
 
     system_content = (
         f"{base_prompt}\n\n"
         "You also have some remembered facts and summaries about the user and past interactions.\n"
         "Use them when relevant, but do not hallucinate additional details.\n\n"
         "Memories:\n"
-        f"{memory_text}"
+        f"{combined_memory}"
     )
 
     history: History = [
@@ -157,6 +259,7 @@ def generate_response(history: History, user_text: str) -> str:
     history.append({"role": "assistant", "content": reply})
     return reply
 
+
 def generate_response_streaming(history: History, user_text: str) -> Iterator[str]:
     """
     Streaming version of generate_response.
@@ -165,25 +268,14 @@ def generate_response_streaming(history: History, user_text: str) -> Iterator[st
     - Calls the OpenAI chat model with stream=True
     - Yields text chunks as they arrive
     - After the stream finishes, appends the full assistant reply to history
-
-    Usage pattern (in cade_brain.py, for example):
-
-        full_reply = ""
-        for chunk in generate_response_streaming(history, user_text):
-            full_reply += chunk
-            # send `chunk` to TTS here
-
-        # `history` now includes the assistant's full reply
     """
     if not user_text:
         return
         yield  # makes this a generator even if we early-return
 
-    # Add the new user message
     history.append({"role": "user", "content": user_text})
     _trim_history_inplace(history)
 
-    # Call OpenAI with streaming enabled
     stream = client.chat.completions.create(
         model=CHAT_MODEL,
         messages=history,
@@ -193,26 +285,20 @@ def generate_response_streaming(history: History, user_text: str) -> Iterator[st
     full_reply_parts: List[str] = []
 
     for chunk in stream:
-        # Each chunk contains a delta with optional content
         choice = chunk.choices[0]
         delta = choice.delta
-
-        # In the new OpenAI python client, delta.content is usually a string (or None)
         token = getattr(delta, "content", None)
         if not token:
             continue
 
         full_reply_parts.append(token)
-        # Yield this token to the caller (cade_brain) immediately
         yield token
 
-    # After streaming is done, join everything and append to history
     full_reply = "".join(full_reply_parts).strip()
     if full_reply:
         history.append({"role": "assistant", "content": full_reply})
 
-
-# ---------- MEMORY EXTRACTION / PRUNING ----------
+# ---------- MEMORY EXTRACTION / PRUNING (LEGACY AUTO SYSTEM) ----------
 
 def extract_memories_from_history(history: History, max_new: int = 5) -> List[str]:
     """
@@ -222,10 +308,9 @@ def extract_memories_from_history(history: History, max_new: int = 5) -> List[st
       - "User lives in Torrance, California."
       - "User prefers responses in Japanese with furigana."
     """
-    # Don’t include the initial system message, just the dialog
+    # Dont include the initial system message, just the dialog
     dialog = history[1:]
 
-    # Build a prompt for summarization / memory extraction
     system = (
         "You are a memory extraction module for a voice assistant.\n"
         "Given a conversation, identify up to a few concise, durable facts or preferences "
@@ -236,7 +321,6 @@ def extract_memories_from_history(history: History, max_new: int = 5) -> List[st
         f"Limit to at most {max_new} items."
     )
 
-    # Flatten dialog messages into one plain-text transcript
     lines = []
     for m in dialog:
         role = m["role"]
@@ -262,7 +346,6 @@ def extract_memories_from_history(history: History, max_new: int = 5) -> List[st
         if isinstance(memories, list):
             return [str(x).strip() for x in memories if str(x).strip()]
     except Exception:
-        # If the model didn't follow instructions, just bail quietly
         pass
 
     return []
@@ -270,44 +353,84 @@ def extract_memories_from_history(history: History, max_new: int = 5) -> List[st
 
 def update_long_term_memory_from_history(history: History, source: str = "conversation") -> None:
     """
-    Call this *after* a session ends (e.g., when Cade hears 'shut down').
+    Unified auto-extracted memory updater.
 
-    - Extracts a few new memories from the history
-    - Appends them to cade_memory.json with metadata
-    - If memory gets too large, asks the model to summarize/prune
+    - Extracts a few new memories from the history.
+    - Appends them as fact objects into memory/long_term.json.
+    - If there are too many facts, compresses/summarizes.
+    - Finally calls compress_memory() to enforce char budget.
     """
-    existing = _load_memory()
     new_memory_texts = extract_memories_from_history(history)
-
     if not new_memory_texts:
         return
 
-    now = time.time()
+    # Load existing unified memory
+    try:
+        if MEMORY_PATH.exists():
+            with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = {}
+    except Exception as e:
+        print(f"[memory] Failed to load long_term.json in update_long_term_memory_from_history: {e}")
+        data = {}
+
+    facts = data.get("facts", [])
+    if not isinstance(facts, list):
+        facts = []
+
+    now_iso = datetime.utcnow().isoformat()
+
     for text in new_memory_texts:
-        existing.append(
+        text = str(text).strip()
+        if not text:
+            continue
+        facts.append(
             {
+                "id": f"auto_{int(time.time())}_{random.randint(1000, 9999)}",
+                "person_id": None,  # future use for facial recognition
                 "text": text,
-                "created_at": now,
+                "created": now_iso,
+                "importance": 4,    # auto-extracted: medium importance
                 "source": source,
-                "importance": 1,  # simple placeholder; could be scored later
             }
         )
 
-    # If we exceed the max, prune/summarize
-    if len(existing) > MAX_MEMORY_ITEMS:
-        existing = _prune_and_summarize_memories(existing)
+    # If too many facts, summarize/compress them
+    if len(facts) > MAX_MEMORY_ITEMS:
+        facts = _prune_and_summarize_memories(facts)
 
-    _save_memory(existing)
+    data["facts"] = facts
+
+    try:
+        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(MEMORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"[memory] Failed to save long_term.json in update_long_term_memory_from_history: {e}")
+        return
+
+    # Finally keep it lean by character budget
+    compress_memory()
 
 
-def _prune_and_summarize_memories(memories: List[MemoryItem]) -> List[MemoryItem]:
+
+
+def _prune_and_summarize_memories(facts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    When memory is too large, we:
-    - Send all memory texts to the model
-    - Ask for a tighter set of summarized bullet points
-    - Replace the memory store with that new reduced list.
+    When unified memory is too large, use the model to compress all fact texts
+    into at most TARGET_MEMORY_ITEMS summary bullet points, and rebuild facts
+    from those summaries.
     """
-    memory_texts = [m["text"] for m in memories]
+    # Extract just the text strings
+    memory_texts = []
+    for f in facts:
+        t = str(f.get("text", "")).strip()
+        if t:
+            memory_texts.append(t)
+
+    if not memory_texts:
+        return []
 
     system = (
         "You are a memory compression module for a voice assistant.\n"
@@ -338,23 +461,36 @@ def _prune_and_summarize_memories(memories: List[MemoryItem]) -> List[MemoryItem
         if not isinstance(compressed, list):
             raise ValueError("Not a list")
 
-        now = time.time()
-        new_memories: List[MemoryItem] = []
-        for text in compressed:
+        now_iso = datetime.utcnow().isoformat()
+        new_facts: List[Dict[str, Any]] = []
+        for idx, text in enumerate(compressed):
             text = str(text).strip()
             if not text:
                 continue
-            new_memories.append(
+            new_facts.append(
                 {
+                    "id": f"summary_{int(time.time())}_{idx}",
+                    "person_id": None,   # summaries are generic
                     "text": text,
-                    "created_at": now,
+                    "created": now_iso,
+                    "importance": 5,     # slightly higher than auto-extracted
                     "source": "summary",
-                    "importance": 1,
                 }
             )
-        return new_memories
-    except Exception:
-        # If summarization fails, fall back to the most recent items
-        memories_sorted = sorted(memories, key=lambda m: m.get("created_at", 0), reverse=True)
-        return memories_sorted[:TARGET_MEMORY_ITEMS]
+        return new_facts
+    except Exception as e:
+        print(f"[memory] Summary compression failed, falling back to recent facts: {e}")
+        # If summarization fails, keep the most recent facts up to TARGET_MEMORY_ITEMS
+        # Sort by created time if present
+        def created_ts(f):
+            created = f.get("created")
+            if not created:
+                return 0.0
+            try:
+                return datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                return 0.0
+
+        facts_sorted = sorted(facts, key=lambda f: -created_ts(f))
+        return facts_sorted[:TARGET_MEMORY_ITEMS]
 

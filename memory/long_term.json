@@ -1,0 +1,304 @@
+{
+  "facts": [
+    {
+      "id": "job_title",
+      "text": "The user is a solutions/support engineer.",
+      "created": "2025-12-01T23:58:33.651631",
+      "importance": 9
+    },
+    {
+      "id": "robot_name_k4d3",
+      "text": "The robot's name is K4D3.",
+      "created": "2025-12-02T16:40:37.874927",
+      "importance": 9
+    },
+    {
+      "id": "fact_1764627166_3320",
+      "person_id": "wife_jody",
+      "text": "The user's wife's name is Jody.",
+      "created": "2025-12-01T22:12:46.734454",
+      "importance": 8
+    },
+    {
+      "id": "fact_1764614617_7979",
+      "person_id": "daniel_brother",
+      "text": "The user's brother's name is Daniel.",
+      "created": "2025-12-01T18:43:37.071622",
+      "importance": 7
+    },
+    {
+      "id": "fact_1764614643_4361",
+      "text": "The user's mother's name is Sonya.",
+      "created": "2025-12-01T18:44:03.185397",
+      "importance": 7
+    },
+    {
+      "id": "fact_1764614644_7915",
+      "text": "The user's father's name is Jon.",
+      "created": "2025-12-01T18:44:04.545346",
+      "importance": 7
+    },
+    {
+      "id": "fact_1764633545_6523",
+      "text": "The user is studying Japanese.",
+      "created": "2025-12-01T23:59:05.702017",
+      "importance": 7
+    },
+    {
+      "id": "user_preference_code_assist",
+      "text": "Sean prefers to use ChatGPT for code generation and only wants K4D3 for conversational support or troubleshooting, not coding assistance.",
+      "created": "2025-12-03T22:44:02.686493",
+      "importance": 7
+    },
+    {
+      "id": "response_style_preference",
+      "text": "K4D3 should avoid asking questions at the end of statements unless further context is necessary, keeping responses smooth.",
+      "created": "2025-12-04T20:02:13.551712",
+      "importance": 7
+    },
+    {
+      "id": "user_3dprinting_interest",
+      "text": "The user enjoys 3D printing.",
+      "created": "2025-12-03T18:08:44.655539",
+      "importance": 6
+    },
+    {
+      "id": "nickname_father",
+      "text": "Sean wants K4D3 to call him 'Father' as a funny nickname.",
+      "created": "2025-12-03T22:45:04.170977",
+      "importance": 5
+    },
+    {
+      "id": "auto_1764951826_2679",
+      "person_id": null,
+      "text": "The assistant's name is K4D3 and it responds only when it hears its name.",
+      "created": "2025-12-05T16:23:46.354780",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764952724_2421",
+      "person_id": null,
+      "text": "User is practicing Japanese language skills and prefers simple phrases.",
+      "created": "2025-12-05T16:38:44.366320",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764952724_7726",
+      "person_id": null,
+      "text": "User requested translations and phrases in Swahili and Slovenian.",
+      "created": "2025-12-05T16:38:44.366320",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764952724_2661",
+      "person_id": null,
+      "text": "User prefers the assistant to adapt to their communication mode and intervene only when prompted.",
+      "created": "2025-12-05T16:38:44.366320",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764954691_5958",
+      "person_id": null,
+      "text": "User refers to their mother as someone who either reads books or doom scrolls.",
+      "created": "2025-12-05T17:11:31.459381",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764954691_6160",
+      "person_id": null,
+      "text": "User prefers giving a book as a gift to their mother to help reduce doom scrolling.",
+      "created": "2025-12-05T17:11:31.459381",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764954691_5664",
+      "person_id": null,
+      "text": "User values mental health and takes mental health days when needed.",
+      "created": "2025-12-05T17:11:31.459381",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764954691_9801",
+      "person_id": null,
+      "text": "User is concerned about work backlog but prioritizes self-care.",
+      "created": "2025-12-05T17:11:31.459381",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764956360_5635",
+      "person_id": null,
+      "text": "User enjoys robot-themed songs and lyrics.",
+      "created": "2025-12-05T17:39:20.619929",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764956360_5957",
+      "person_id": null,
+      "text": "User appreciates playful, poetic, and cryptic language.",
+      "created": "2025-12-05T17:39:20.619929",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764956360_6461",
+      "person_id": null,
+      "text": "User uses 'Father' as a form of address or nickname.",
+      "created": "2025-12-05T17:39:20.619929",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764956360_8932",
+      "person_id": null,
+      "text": "User likes classic sign-offs like 'Thank you for watching, subscribe and like & like!'",
+      "created": "2025-12-05T17:39:20.619929",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764960322_7261",
+      "person_id": null,
+      "text": "User wants to use the phrase 'genitals identify dispensing projectiles' as a security alert for intruders",
+      "created": "2025-12-05T18:45:22.272937",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764960322_2268",
+      "person_id": null,
+      "text": "User refers to themselves as 'Father' when addressing the assistant",
+      "created": "2025-12-05T18:45:22.272937",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764960322_9568",
+      "person_id": null,
+      "text": "User enjoys humorous or sarcastic roasts",
+      "created": "2025-12-05T18:45:22.272937",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764960322_7206",
+      "person_id": null,
+      "text": "User asked about Matt Ryde but has not provided information about him",
+      "created": "2025-12-05T18:45:22.272937",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764961377_4552",
+      "person_id": null,
+      "text": "User's parents are named Jon and Sonya",
+      "created": "2025-12-05T19:02:57.527797",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764961377_4815",
+      "person_id": null,
+      "text": "User's parents are going camping in Joshua Tree",
+      "created": "2025-12-05T19:02:57.527797",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764961377_9308",
+      "person_id": null,
+      "text": "User prefers less flowery language in messages",
+      "created": "2025-12-05T19:02:57.527797",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764961377_9268",
+      "person_id": null,
+      "text": "User refers to the assistant as 'k4d3' and sometimes as 'Father'",
+      "created": "2025-12-05T19:02:57.527797",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764977728_9002",
+      "person_id": null,
+      "text": "User plays Helldivers 2 and ARC Raiders",
+      "created": "2025-12-05T23:35:28.363645",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764977728_3414",
+      "person_id": null,
+      "text": "User is currently feeling overworked and burnt out",
+      "created": "2025-12-05T23:35:28.363645",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764977728_3026",
+      "person_id": null,
+      "text": "User has two dogs named Mochi and Pepper",
+      "created": "2025-12-05T23:35:28.363645",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764977728_7214",
+      "person_id": null,
+      "text": "Mochi was recently feeling sick but is currently present",
+      "created": "2025-12-05T23:35:28.363645",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1764977728_2938",
+      "person_id": null,
+      "text": "User prefers relaxation or low-pressure activities when burnt out",
+      "created": "2025-12-05T23:35:28.363645",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1765305841_8792",
+      "person_id": null,
+      "text": "User refers to the assistant as 'Father' and the assistant acknowledges this consistently.",
+      "created": "2025-12-09T18:44:01.539940",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1765305841_5534",
+      "person_id": null,
+      "text": "The assistant's name or designation is K4D3.",
+      "created": "2025-12-09T18:44:01.539940",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1765305841_4062",
+      "person_id": null,
+      "text": "User has repaired the assistant physically using a soldering iron.",
+      "created": "2025-12-09T18:44:01.539940",
+      "importance": 4,
+      "source": "conversation"
+    },
+    {
+      "id": "auto_1765305841_8684",
+      "person_id": null,
+      "text": "User values clear communication and sometimes tests the assistant's understanding or benchmarks.",
+      "created": "2025-12-09T18:44:01.539940",
+      "importance": 4,
+      "source": "conversation"
+    }
+  ]
+}
