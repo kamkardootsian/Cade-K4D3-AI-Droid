@@ -32,7 +32,10 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from collections import deque
 from typing import Iterator, Optional
+
+import numpy as np
 
 from openai import OpenAI
 
@@ -189,6 +192,21 @@ class _Player:
 
 _DONE = object()
 
+# Keep only this much audio queued ahead of the speaker. Small lead means
+# stop() is near-instant and we know what is audible right now (needed for
+# barge-in echo estimation).
+PLAYBACK_LEAD_S = 0.2
+# Rough extra delay of ALSA/DAC after the pipe (matches --buffer-time above)
+ALSA_DELAY_S = 0.1
+
+
+def _pcm_rms(chunk: bytes) -> float:
+    """RMS of S16_LE PCM, normalized to 0..1 (same scale as the mic)."""
+    if len(chunk) < 2:
+        return 0.0
+    a = np.frombuffer(chunk[: len(chunk) - (len(chunk) % 2)], dtype="<i2").astype(np.float32)
+    return float(np.sqrt(np.mean(a * a)) / 32768.0)
+
 
 class SpeechStream:
     """
@@ -199,12 +217,12 @@ class SpeechStream:
         s.say("Hello there.")
         s.say("General Kenobi.")
         s.finish()   # blocks until all audio has played
+        # or s.stop() to cut it off immediately (barge-in)
 
     Internals:
         fetch thread : text queue  -> OpenAI streaming TTS -> audio queue
-        play thread  : audio queue -> aplay stdin
-    The fetch thread starts synthesizing the next sentence while the current
-    one is still playing.
+        play thread  : audio queue -> aplay stdin (paced in real time)
+    The fetch thread synthesizes sentence N+1 while sentence N plays.
     """
 
     def __init__(self, on_first_audio=None):
@@ -214,6 +232,11 @@ class SpeechStream:
         self._on_first_audio = on_first_audio
         self._player: Optional[_Player] = None
         self._t_start = time.time()
+        self.first_audio_at: Optional[float] = None
+        self.text_queued = threading.Event()   # set once any text/clip is queued
+        self.spoken: list[str] = []            # text pieces whose audio started
+        self._ref_lock = threading.Lock()
+        self._ref: "deque[tuple[float, float]]" = deque(maxlen=2000)  # (audible_time, rms)
         self._fetch_t = threading.Thread(target=self._fetch_loop, daemon=True)
         self._play_t = threading.Thread(target=self._play_loop, daemon=True)
         self._fetch_t.start()
@@ -223,7 +246,14 @@ class SpeechStream:
     def say(self, text: str) -> None:
         text = (text or "").strip()
         if text:
+            self.text_queued.set()
             self._text_q.put(text)
+
+    def play_clip(self, pcm: bytes, label: str = "") -> None:
+        """Queue pre-rendered 24 kHz PCM (e.g. a cached filler) in order."""
+        if pcm:
+            self.text_queued.set()
+            self._text_q.put(("clip", pcm, label))
 
     def finish(self) -> None:
         """Signal no more text and block until playback has fully drained."""
@@ -232,56 +262,111 @@ class SpeechStream:
         self._play_t.join()
 
     def stop(self) -> None:
-        """Abort immediately (for barge-in / interruptions)."""
+        """Cut speech off immediately (barge-in)."""
+        if self._stopped.is_set():
+            return
         self._stopped.set()
         if self._player:
             self._player.kill()
         self._text_q.put(_DONE)
-        try:
-            self._audio_q.put_nowait(_DONE)
-        except queue.Full:
-            pass
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped.is_set()
+
+    def is_active(self) -> bool:
+        return self._play_t.is_alive() and not self._stopped.is_set()
+
+    def playback_level(self, window_s: float = 0.4) -> float:
+        """Max RMS of the audio estimated to be coming out of the speaker now."""
+        now = time.time()
+        lo, hi = now - window_s, now + 0.05
+        with self._ref_lock:
+            vals = [r for (t, r) in self._ref if lo <= t <= hi]
+        return max(vals) if vals else 0.0
 
     # -- threads --
+    def _put_audio(self, item) -> bool:
+        while not self._stopped.is_set():
+            try:
+                self._audio_q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _fetch_loop(self) -> None:
         while not self._stopped.is_set():
             item = self._text_q.get()
             if item is _DONE:
                 break
+            if isinstance(item, tuple) and item[0] == "clip":
+                _, pcm, label = item
+                self._put_audio(("rate", PCM_RATE))
+                self._put_audio(("label", label))
+                for i in range(0, len(pcm), STREAM_CHUNK_BYTES):
+                    if not self._put_audio(pcm[i:i + STREAM_CHUNK_BYTES]):
+                        break
+                continue
             pcm_iter, rate = _synth_stream(item)  # type: ignore[arg-type]
-            self._audio_q.put(("rate", rate))
+            self._put_audio(("rate", rate))
+            self._put_audio(("label", item))
             for chunk in pcm_iter:
-                if self._stopped.is_set():
+                if self._stopped.is_set() or not self._put_audio(chunk):
                     break
-                self._audio_q.put(chunk)
         self._audio_q.put(_DONE)
 
     def _play_loop(self) -> None:
-        first = True
-        while True:
+        clock0 = None      # wall time corresponding to audio position 0
+        written_s = 0.0    # seconds of audio written to the current player
+        rate = PCM_RATE
+        pending_label = None
+        while not self._stopped.is_set():
             item = self._audio_q.get()
             if item is _DONE:
                 break
-            if isinstance(item, tuple) and item[0] == "rate":
-                rate = item[1]
-                # (Re)open aplay only if needed (e.g. Piper uses another rate)
-                if self._player is None or self._player.rate != rate:
-                    if self._player:
-                        self._player.close()
-                    self._player = _Player(rate)
+            if isinstance(item, tuple):
+                if item[0] == "rate":
+                    if self._player is None or self._player.rate != item[1]:
+                        if self._player:
+                            self._player.close()
+                        rate = item[1]
+                        self._player = _Player(rate)
+                        clock0, written_s = None, 0.0
+                elif item[0] == "label":
+                    pending_label = item[1]
                 continue
             if self._player is None:
-                self._player = _Player(PCM_RATE)
-            if first:
-                first = False
-                print(f"[tts] First audio after {time.time() - self._t_start:.2f}s")
+                self._player = _Player(rate)
+
+            now = time.time()
+            if clock0 is None or now > clock0 + written_s:
+                # first write, or we underran: re-anchor the clock
+                clock0 = now - written_s
+            if self.first_audio_at is None:
+                self.first_audio_at = now
+                print(f"[tts] First audio after {now - self._t_start:.2f}s")
                 if self._on_first_audio:
                     try:
                         self._on_first_audio()
                     except Exception:
                         pass
+            if pending_label is not None:
+                if pending_label:
+                    self.spoken.append(pending_label)
+                pending_label = None
+
+            dur = len(item) / (2 * rate)  # type: ignore[arg-type]
+            with self._ref_lock:
+                self._ref.append((clock0 + written_s + ALSA_DELAY_S, _pcm_rms(item)))  # type: ignore[arg-type]
             if not self._player.write(item):  # type: ignore[arg-type]
                 break
+            written_s += dur
+            # Pace: don't get more than PLAYBACK_LEAD_S ahead of real time
+            ahead = (clock0 + written_s) - time.time()
+            if ahead > PLAYBACK_LEAD_S:
+                self._stopped.wait(ahead - PLAYBACK_LEAD_S)
+
         if self._player:
             if self._stopped.is_set():
                 self._player.kill()
@@ -308,6 +393,14 @@ def _cache_path(text: str) -> Path:
     key = f"{OPENAI_TTS_MODEL}|{OPENAI_TTS_VOICE}|{OPENAI_TTS_INSTRUCTIONS}|{text}"
     h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
     return CACHE_DIR / f"{h}.pcm"
+
+
+def cached_pcm(text: str) -> Optional[bytes]:
+    """Return cached 24 kHz PCM for a phrase, or None if not cached yet."""
+    path = _cache_path((text or "").strip())
+    if path.exists() and path.stat().st_size > 0:
+        return path.read_bytes()
+    return None
 
 
 def _play_pcm_file(path: Path) -> None:

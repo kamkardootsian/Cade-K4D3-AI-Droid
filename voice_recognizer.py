@@ -6,6 +6,8 @@ import sounddevice as sd
 from faster_whisper import WhisperModel
 import contextlib
 import os
+import threading
+from collections import deque
 
 # ---------- CONFIG ----------
 SAMPLE_RATE = 16000
@@ -251,6 +253,142 @@ def _transcribe_audio(audio: np.ndarray) -> str:
             )
 
     return text
+
+
+def transcribe(audio: np.ndarray) -> str:
+    """Public wrapper: transcribe 16 kHz mono float32 audio."""
+    return _transcribe_audio(audio)
+
+
+# ---------- BARGE-IN (interrupting Cade while it talks) ----------
+#
+# There is no hardware echo cancellation, so the mic hears Cade's own voice.
+# We know exactly what audio we're sending to the speaker, so we learn the
+# "echo gain" (mic level / speaker level) and only treat the mic as a human
+# interrupting when it's clearly louder than the expected echo, for a
+# sustained moment.
+
+BARGE_IN_ENABLED = True
+BARGE_BLOCK_S = 0.05        # mic analysis block
+BARGE_HOLD_S = 0.25         # need this much continuous "loud" audio to trigger
+BARGE_GRACE_S = 0.4         # ignore the first moments of playback (learn echo)
+BARGE_MARGIN = 2.0          # mic must exceed expected echo by this factor
+BARGE_MIN_RMS = 0.02        # and be at least this loud in absolute terms
+BARGE_INITIAL_ECHO_GAIN = 1.0   # conservative start; learned downward over time
+
+_echo_gain = BARGE_INITIAL_ECHO_GAIN   # persists across turns
+
+
+class BargeInMonitor:
+    """
+    Watches the mic while Cade speaks.
+
+        mon = BargeInMonitor(speech.playback_level, on_trigger=speech.stop)
+        mon.start()
+        ... speech plays ...
+        mon.stop()                 # if speech finished normally
+        mon.wait_for_utterance()   # -> 16 kHz audio of what the user said, or None
+
+    When triggered it calls on_trigger() (stop TTS) and keeps recording on
+    the same open stream until the user pauses, so the first words of the
+    interruption are not lost.
+    """
+
+    def __init__(self, playback_level, on_trigger=None):
+        self._playback_level = playback_level
+        self._on_trigger = on_trigger
+        self._stop = threading.Event()
+        self.triggered = threading.Event()
+        self.audio: np.ndarray | None = None
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        if BARGE_IN_ENABLED:
+            self._t.start()
+        return self
+
+    def stop(self):
+        """Stop monitoring (only takes effect if not already triggered)."""
+        self._stop.set()
+
+    def wait_for_utterance(self) -> np.ndarray | None:
+        if self._t.is_alive() or self._t.ident is not None:
+            self._t.join()
+        return self.audio if self.triggered.is_set() else None
+
+    def _run(self):
+        global _echo_gain
+        dev_index = INPUT_DEVICE_INDEX if INPUT_DEVICE_INDEX is not None else sd.default.device[0]
+        stream, sr, _ch = _open_input_stream_for_device(dev_index)
+        if stream is None:
+            return
+        n = int(sr * BARGE_BLOCK_S)
+        t0 = time.time()
+        pre_roll = deque(maxlen=int(round(0.4 / BARGE_BLOCK_S)))
+        loud_blocks = 0
+        need = max(1, int(round(BARGE_HOLD_S / BARGE_BLOCK_S)))
+
+        try:
+            with stream:
+                # ---- watch for interruption ----
+                while not self._stop.is_set():
+                    block, _ = stream.read(n)
+                    mono = block.mean(axis=1) if block.ndim > 1 else block.flatten()
+                    mic = float(np.sqrt(np.mean(mono ** 2))) if mono.size else 0.0
+                    ref = self._playback_level()
+                    pre_roll.append(mono)
+
+                    if time.time() - t0 < BARGE_GRACE_S:
+                        # learning only
+                        if ref > 0.01:
+                            r = mic / ref
+                            _echo_gain = 0.8 * _echo_gain + 0.2 * r if r < _echo_gain else _echo_gain
+                        continue
+
+                    expected = _echo_gain * ref
+                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD * 2)
+                    if mic > threshold:
+                        loud_blocks += 1
+                        if loud_blocks >= need:
+                            print(f"[barge-in] Interrupted! mic={mic:.3f} echo~{expected:.3f} "
+                                  f"(gain {_echo_gain:.2f})")
+                            self.triggered.set()
+                            if self._on_trigger:
+                                self._on_trigger()
+                            break
+                    else:
+                        loud_blocks = 0
+                        # Learn echo gain: fall fast, rise slowly
+                        if ref > 0.01:
+                            r = mic / ref
+                            if r < _echo_gain:
+                                _echo_gain = 0.9 * _echo_gain + 0.1 * r
+                            else:
+                                _echo_gain = 0.995 * _echo_gain + 0.005 * r
+
+                if not self.triggered.is_set():
+                    return
+
+                # ---- record the rest of the interruption ----
+                chunks = list(pre_roll)
+                last_voice = time.time()
+                start = time.time()
+                while time.time() - start < MAX_RECORD_TIME:
+                    block, _ = stream.read(n)
+                    mono = block.mean(axis=1) if block.ndim > 1 else block.flatten()
+                    chunks.append(mono)
+                    level = float(np.sqrt(np.mean(mono ** 2))) if mono.size else 0.0
+                    if level > SILENCE_THRESHOLD:
+                        last_voice = time.time()
+                    elif time.time() - last_voice >= TRAILING_SILENCE:
+                        break
+        except sd.PortAudioError as e:
+            print(f"[barge-in] PortAudioError: {e}")
+            return
+
+        audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype="float32")
+        print(f"[barge-in] Captured {len(audio) / sr:.2f}s of interruption audio.")
+        self.audio = _resample_to_16k(audio, sr, SAMPLE_RATE)
 
 
 def listen_and_transcribe_auto() -> str:

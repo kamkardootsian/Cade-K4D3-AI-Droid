@@ -25,10 +25,10 @@ from pathlib import Path
 import re
 from typing import List, Dict
 from vision_backend import describe_scene
-from voice_recognizer import listen_and_transcribe_auto
+from voice_recognizer import listen_and_transcribe_auto, BargeInMonitor, transcribe
 from ai_backend import new_history, generate_response, generate_response_streaming
 
-from tts_backend import speak, speak_cached, prewarm_cache, SpeechStream
+from tts_backend import speak, speak_cached, prewarm_cache, cached_pcm, SpeechStream
 import subprocess
 import threading
 import queue
@@ -284,32 +284,88 @@ class SentenceChunker:
         return [piece] if piece else []
 
 
-def stream_reply_and_speak(history, user_text: str, eye=None, original_user_text: str | None = None) -> str:
+# --- "Thinking words": instant, pre-cached filler clips ---
+# If no real speech is ready after FILLER_DELAY_S, play a short filler from
+# disk (no API call, zero latency) while the LLM/TTS catch up.
+FILLER_ENABLED = True
+FILLER_DELAY_S = 0.6
+FILLER_PHRASES = [
+    "Hmm.",
+    "Let me see.",
+    "Ah.",
+    "Right.",
+    "Processing.",
+    "One sec.",
+]
+
+# Interruptions that mean "stop talking" rather than a new request
+STOP_PHRASES = {
+    "stop", "stop it", "stop talking", "never mind", "nevermind", "quiet",
+    "be quiet", "shut up", "enough", "that s enough", "ok stop", "okay stop",
+    "wait", "hold on", "cade stop", "k4 stop", "kate stop",
+}
+
+
+def is_stop_phrase(text: str) -> bool:
+    return normalize(text) in STOP_PHRASES
+
+
+def stream_reply_and_speak(history, user_text: str, eye=None,
+                           original_user_text: str | None = None) -> str | None:
     """
     Stream the model's reply and speak it sentence-by-sentence while it is
-    still being generated.
+    still being generated. The user can interrupt (barge in) at any time.
 
     - Peeks at the first line for the MODE header.
     - MODE:CHAT (or no header): streams the text straight into TTS.
     - MODE:ACT: buffers silently, then runs handle_action().
-    Returns the full raw reply text.
+
+    Returns:
+        None            -> Cade finished speaking normally
+        str (maybe "")  -> the user interrupted; this is what they said
     """
     t0 = time.time()
     raw = ""
     mode = None            # None = undecided, "CHAT", "ACT"
     pending = ""           # text received before the mode is decided
     chunker = SentenceChunker()
-    speech = None
     spoken_any = False
+    queue_lock = threading.Lock()
+    monitor = None
 
-    def start_speech():
-        nonlocal speech
-        if speech is None:
-            speech = SpeechStream(on_first_audio=(eye.speaking if eye else None))
-        return speech
+    def on_first_audio():
+        nonlocal monitor
+        if eye:
+            eye.speaking()
+        monitor = BargeInMonitor(speech.playback_level, on_trigger=speech.stop).start()
 
+    speech = SpeechStream(on_first_audio=on_first_audio)
+
+    def say(piece: str):
+        with queue_lock:
+            speech.say(piece)
+        print(f"[speak] {piece}")
+
+    def filler_timer():
+        time.sleep(FILLER_DELAY_S)
+        with queue_lock:
+            if speech.text_queued.is_set() or speech.stopped:
+                return
+            choices = [p for p in FILLER_PHRASES if cached_pcm(p)]
+            if not choices:
+                return
+            phrase = random.choice(choices)
+            print(f"[filler] {phrase}")
+            speech.play_clip(cached_pcm(phrase), label="")
+
+    if FILLER_ENABLED:
+        threading.Thread(target=filler_timer, daemon=True).start()
+
+    gen = generate_response_streaming(history, user_text)
     first_token = True
-    for token in generate_response_streaming(history, user_text):
+    for token in gen:
+        if speech.stopped:
+            break
         if first_token:
             first_token = False
             print(f"[llm] First token after {time.time() - t0:.2f}s")
@@ -337,32 +393,63 @@ def stream_reply_and_speak(history, user_text: str, eye=None, original_user_text
 
         if mode == "CHAT":
             for piece in chunker.feed(token):
-                start_speech().say(piece)
+                say(piece)
                 spoken_any = True
-                print(f"[speak] {piece}")
+
+    # ---------- interrupted while generating / speaking ----------
+    def handle_interrupt() -> str:
+        gen.close()  # stop pulling tokens (history append is skipped)
+        heard = " ".join(speech.spoken).strip()
+        # Keep history honest: user msg is already in; record what was said.
+        if history and history[-1]["role"] == "user":
+            history.append({
+                "role": "assistant",
+                "content": (heard + " [interrupted by user]").strip(),
+            })
+        audio = monitor.wait_for_utterance() if monitor else None
+        said = transcribe(audio) if audio is not None and audio.size else ""
+        print(f"[barge-in] User said: {said!r}")
+        return said
+
+    if speech.stopped:
+        return handle_interrupt()
 
     print(f"[llm] Reply complete after {time.time() - t0:.2f}s")
 
     if mode == "ACT":
+        speech.finish()            # let any filler finish
+        if monitor:
+            monitor.stop()
+            if monitor.wait_for_utterance() is not None:
+                return handle_interrupt()
         _, action, args, _ = parse_model_reply(raw)
         print(f"[stream] MODE:ACT action={action} args={args}")
-        handle_action(action, args, history, original_user_text or user_text, eye)
-        return raw
+        return handle_action(action, args, history, original_user_text or user_text, eye)
 
     # CHAT (or undecided with very short reply)
     if mode is None and pending.strip() and not pending.strip().upper().startswith("MODE:"):
         chunker.feed(pending)
     for piece in chunker.flush():
-        start_speech().say(piece)
+        say(piece)
         spoken_any = True
-        print(f"[speak] {piece}")
-
     if not spoken_any:
-        start_speech().say("I'm not sure what to say.")
+        say("I'm not sure what to say.")
 
     print(f"Cade: {raw}")
-    speech.finish()  # block until audio done so the mic doesn't hear Cade
-    return raw
+    speech.finish()  # block until audio done (or until interrupted)
+    if speech.stopped:
+        # The full reply is already in history; replace it with what was heard.
+        if history and history[-1]["role"] == "assistant":
+            heard = " ".join(speech.spoken).strip()
+            history[-1]["content"] = (heard + " [interrupted by user]").strip()
+        audio = monitor.wait_for_utterance() if monitor else None
+        said = transcribe(audio) if audio is not None and audio.size else ""
+        print(f"[barge-in] User said: {said!r}")
+        return said
+    if monitor:
+        monitor.stop()
+        monitor.wait_for_utterance()
+    return None
 
 
 class AsyncEye:
@@ -472,7 +559,7 @@ def handle_action(action: str | None,
     """
     if not action:
         print("[handle_action] No ACTION provided, ignoring.")
-        return
+        return None
 
     args = args or {}
     action_upper = action.upper()
@@ -524,12 +611,12 @@ def handle_action(action: str | None,
         if eye:
             eye.speaking()
         speak(fallback)
-        return
+        return None
 
     if eye:
         eye.thinking()
     # Stream the follow-up straight into speech
-    stream_reply_and_speak(history, followup_prompt, eye, original_user_text=user_text)
+    return stream_reply_and_speak(history, followup_prompt, eye, original_user_text=user_text)
 
 
 def handle_model_reply(history,
@@ -584,7 +671,7 @@ def cade_loop() -> None:
     # Pre-synthesize fixed phrases in the background so they play instantly.
     threading.Thread(
         target=prewarm_cache,
-        args=([WAKE_REPLY, STANDBY_REPLY, "One moment, let me look."],),
+        args=([WAKE_REPLY, STANDBY_REPLY, "One moment, let me look."] + FILLER_PHRASES,),
         daemon=True,
     ).start()
 
@@ -618,10 +705,11 @@ def cade_loop() -> None:
             eye.listening()
 
         # -------- FIRST RESPONSE --------
+        next_utterance = None   # set when the user interrupts Cade
         if command:
             if eye:
                 eye.thinking()
-            stream_reply_and_speak(history, command, eye)
+            next_utterance = stream_reply_and_speak(history, command, eye)
         else:
             # No explicit command after wake word (cached -> instant)
             print(f"Cade: {WAKE_REPLY}")
@@ -641,7 +729,14 @@ def cade_loop() -> None:
             if eye:
                 eye.listening()
 
-            user_utterance = listen_and_transcribe_auto()
+            if next_utterance is not None:
+                # User barged in: use what they said instead of listening again
+                user_utterance, next_utterance = next_utterance, None
+                if not user_utterance or is_stop_phrase(user_utterance):
+                    print("[barge-in] Stopped talking; listening.")
+                    continue
+            else:
+                user_utterance = listen_and_transcribe_auto()
             if not user_utterance:
                 continue
 
@@ -674,8 +769,8 @@ def cade_loop() -> None:
             if eye:
                 eye.thinking()
 
-            # Stream reply -> speech in real time
-            stream_reply_and_speak(history, user_utterance, eye)
+            # Stream reply -> speech in real time (returns text if interrupted)
+            next_utterance = stream_reply_and_speak(history, user_utterance, eye)
 
             # Back to listening glow for next turn
             if eye:

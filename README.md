@@ -252,3 +252,14 @@ Cade now streams every stage so it starts talking while it is still thinking:
 
 Latency is logged on every turn: `[llm] First token after …`, `[tts] First audio after …`.
 Tuning knobs: `TRAILING_SILENCE` / `PRE_ROLL` (voice_recognizer.py), `FIRST_CHUNK_MIN_CHARS` (cade_brain.py), `APLAY_CMD` device (tts_backend.py).
+
+🛑 Interrupting Cade (barge-in)
+
+Talk over Cade while it's speaking and it stops mid-sentence, records what you say, and answers that instead. Say just "stop", "wait" or "never mind" and it stops and listens.
+
+- There's no hardware echo cancellation, so `BargeInMonitor` (voice_recognizer.py) compares the mic level against the audio Cade is playing, learns the echo gain each turn, and only triggers when the mic is `BARGE_MARGIN`× louder than the expected echo for `BARGE_HOLD_S`.
+- Look for `[barge-in] Interrupted! mic=… echo~… (gain …)` in the logs. If Cade interrupts itself, raise `BARGE_MARGIN` / `BARGE_MIN_RMS`; if it ignores you, lower them. `BARGE_IN_ENABLED = False` turns it off.
+
+💭 Thinking words
+
+If no real speech is ready within `FILLER_DELAY_S` (0.6 s), Cade plays a short filler ("Hmm.", "Let me see.") from the local cache: no extra API call, zero latency. Edit `FILLER_PHRASES` in cade_brain.py; set `FILLER_ENABLED = False` to disable.
