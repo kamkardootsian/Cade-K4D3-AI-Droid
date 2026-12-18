@@ -10,17 +10,18 @@ import threading
 from collections import deque
 
 # ---------- CONFIG ----------
+CURRENT_STT_LANGUAGE = "en"
 SAMPLE_RATE = 16000
 CHANNELS = 1
 
-MODEL_NAME = "tiny.en"  # or "base.en" etc. if Pi 5 can handle it
+MODEL_NAME = "tiny"  # or "base.en" etc. if Pi 5 can handle it
 
 # Audio device; set to an index from sd.query_devices() if needed
 INPUT_DEVICE_INDEX = 0  # e.g. 2
 
 # VAD-ish settings
 BLOCK_DURATION = 0.1       # seconds per audio chunk (smaller = faster end-of-speech detection)
-SILENCE_THRESHOLD = 0.008   # RMS below this = "silence"
+SILENCE_THRESHOLD = 0.05   # RMS below this = "silence"
 MIN_SPEECH_DURATION = 0.5  # must have at least this much voiced audio
 TRAILING_SILENCE = 0.5     # stop after this much silence *after* speech (lower = snappier, but may cut you off mid-pause)
 PRE_ROLL = 0.3             # seconds of audio kept from *before* speech starts, so the first syllable isn't clipped
@@ -133,7 +134,6 @@ def _record_until_silence() -> np.ndarray:
 
     block_size = int(device_sr * BLOCK_DURATION)
     chunks = []
-    from collections import deque
     pre_roll = deque(maxlen=max(1, int(round(PRE_ROLL / BLOCK_DURATION))))
 
     speech_started = False
@@ -209,7 +209,15 @@ def _record_until_silence() -> np.ndarray:
     audio_16k = _resample_to_16k(audio, device_sr, SAMPLE_RATE)
     return audio_16k
 
-
+def set_stt_language(lang: str) -> None:
+    """
+    Set the current STT language code used by Whisper.
+    Example: "en", "ja".
+    """
+    global CURRENT_STT_LANGUAGE
+    # Basic sanity: fall back to English if empty/None
+    CURRENT_STT_LANGUAGE = lang or "en"
+    print(f"[voice_recognizer] STT language set to: {CURRENT_STT_LANGUAGE}")
 
 def _transcribe_audio(audio: np.ndarray) -> str:
     """Run faster-whisper on a numpy audio array."""
@@ -222,11 +230,11 @@ def _transcribe_audio(audio: np.ndarray) -> str:
     segments, info = model.transcribe(
         audio,
         beam_size=1,
-        language="en",
+        language=CURRENT_STT_LANGUAGE,
         vad_filter=True,
         initial_prompt=(
         "The robot's name is k4d3, known as k4 or Cade. "
-        "The user will often say the word 'Cade' or 'k4' clearly. "
+        "The user is likely to say the word 'Hey Cade', 'Hello Cade', or 'Hey k4' clearly. "
         "Prefer transcribing similar sounds (like 'cade', 'kade', 'k4', 'k4d3', 'kate') as 'Cade'. "
         "The robot only responds when it hears its name."
         )
