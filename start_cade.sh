@@ -24,9 +24,6 @@ if [ -f .env ]; then
     . ./.env
     set +a
 fi
-if [ -z "$OPENAI_API_KEY" ]; then
-    echo "[start] WARNING: OPENAI_API_KEY is not set - Cade won't be able to think or talk."
-fi
 
 # At boot Wi-Fi can take a while. Wait (up to 60s) until OpenAI's hostname
 # resolves, instead of crashing/looping on the first request.
@@ -40,4 +37,9 @@ done
 
 # Activate venv and run Cade
 source venv/bin/activate
+
+# Checked after the venv, since some setups export the key in venv/bin/activate.
+if [ -z "$OPENAI_API_KEY" ]; then
+    echo "[start] WARNING: OPENAI_API_KEY is not set - Cade won't be able to think or talk."
+fi
 exec python -u cade_brain.py
