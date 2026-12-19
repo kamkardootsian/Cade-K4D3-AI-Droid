@@ -26,7 +26,14 @@ INPUT_DEVICE_INDEX = INPUT_DEVICE
 BLOCK_DURATION = 0.1       # seconds per audio chunk (smaller = faster end-of-speech detection)
 SILENCE_THRESHOLD = AUDIO_SILENCE_THRESHOLD   # per mic, set in audio_config.py
 MIN_SPEECH_DURATION = 0.5  # must have at least this much voiced audio
-TRAILING_SILENCE = 0.5     # stop after this much silence *after* speech (lower = snappier, but may cut you off mid-pause)
+TRAILING_SILENCE = 0.4     # stop after this much silence *after* speech (lower = snappier, but may cut you off mid-pause)
+
+# Called (in the recording thread) the moment speech starts; cade_brain uses
+# it to warm up the OpenAI connection while you're still talking.
+on_speech_start = None
+
+# Timestamps of the latest utterance, for the per-turn latency report
+LAST_TURN = {"speech_end": None, "record_stop": None, "stt_done": None}
 PRE_ROLL = 0.3             # seconds of audio kept from *before* speech starts, so the first syllable isn't clipped
 MAX_RECORD_TIME = 15.0     # safety upper bound in seconds
 # ----------------------------
@@ -168,6 +175,11 @@ def _record_until_silence() -> np.ndarray:
                         speech_started = True
                         last_voice_time = time.time()
                         print("[record] Speech detected, recording...")
+                        if on_speech_start:
+                            try:
+                                on_speech_start()
+                            except Exception:
+                                pass
                         chunks.extend(pre_roll)
                         chunks.append(mono)
                     else:
@@ -184,6 +196,8 @@ def _record_until_silence() -> np.ndarray:
                                 print(
                                     f"[record] Trailing silence ({silence_time:.2f}s) reached, stopping."
                                 )
+                                LAST_TURN["speech_end"] = last_voice_time
+                                LAST_TURN["record_stop"] = time.time()
                                 break
 
     except sd.PortAudioError as e:
@@ -356,6 +370,8 @@ class BargeInMonitor:
         self.triggered = threading.Event()
         self.audio: np.ndarray | None = None
         self.trigger_level = 0.0
+        self.speech_end = None
+        self.record_stop = None
         self._t = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -452,6 +468,8 @@ class BargeInMonitor:
                         last_voice = time.time()
                     elif time.time() - last_voice >= TRAILING_SILENCE:
                         break
+                self.speech_end = last_voice
+                self.record_stop = time.time()
         except sd.PortAudioError as e:
             print(f"[barge-in] PortAudioError: {e}")
             return
@@ -473,6 +491,7 @@ def listen_and_transcribe_auto() -> str:
         return ""
 
     text = _transcribe_audio(audio)
+    LAST_TURN["stt_done"] = time.time()
     print(f"[result] You said: {text!r}")
     return text
 

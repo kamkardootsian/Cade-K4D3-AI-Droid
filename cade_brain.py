@@ -270,7 +270,7 @@ class SentenceChunker:
 # If no real speech is ready after FILLER_DELAY_S, play a short filler from
 # disk (no API call, zero latency) while the LLM/TTS catch up.
 FILLER_ENABLED = True
-FILLER_DELAY_S = 0.6
+FILLER_DELAY_S = 0.9   # only fill when the real reply is actually slow
 FILLER_PHRASES = {
     "en": ["Hmm.", "Let me see.", "Ah.", "Right.", "Processing.", "One sec."],
     "ja": ["うーん。", "えーと。", "なるほど。", "ちょっと待ってね。"],
@@ -371,6 +371,48 @@ def verify_interruption(audio, cade_text: str):
     return False, text
 
 
+def report_latency(t0: float, st: dict) -> None:
+    """One line per turn: where the time went between you stopping and Cade talking."""
+    lt = voice_recognizer.LAST_TURN
+    first_speech = min((s.first_speech_at for s in st["streams"] if s.first_speech_at),
+                       default=None)
+    end, stop, stt = lt.get("speech_end"), lt.get("record_stop"), lt.get("stt_done")
+    if not (first_speech and end and stop and stt and st["first_token_at"]):
+        return
+    if t0 - stt > 5:   # stale timestamps (e.g. an action follow-up)
+        return
+    print(f"[latency] you stopped -> Cade talking: {first_speech - end:.2f}s  "
+          f"(end-of-speech wait {stop - end:.2f} | whisper {stt - stop:.2f} | "
+          f"to LLM {t0 - stt:.2f} | LLM first token {st['first_token_at'] - t0:.2f} | "
+          f"first sentence + TTS {first_speech - st['first_token_at']:.2f})")
+
+
+_last_warm = 0.0
+
+
+def warm_connections() -> None:
+    """
+    Called the moment you start talking. If Cade has been quiet a while, the
+    HTTPS connections to OpenAI have gone cold; reopening them costs ~0.1-0.3 s.
+    A tiny request now (while you're still talking) hides that cost.
+    """
+    global _last_warm
+    now = time.time()
+    if now - _last_warm < 20:
+        return
+    _last_warm = now
+
+    def _go():
+        import ai_backend
+        import tts_backend
+        for c in (ai_backend.client, tts_backend.client):
+            try:
+                c.with_options(timeout=3.0, max_retries=0).models.retrieve(ai_backend.CHAT_MODEL)
+            except Exception:
+                pass
+    threading.Thread(target=_go, daemon=True).start()
+
+
 def stream_reply_and_speak(history, user_text: str, eye=None,
                            original_user_text: str | None = None) -> str | None:
     """
@@ -394,7 +436,8 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
     chunker = SentenceChunker()
     queue_lock = threading.Lock()
     pieces: List[str] = []   # every text piece queued for speech, in order
-    st = {"speech": None, "monitor": None, "base": 0, "false_alarms": 0, "barge": True}
+    st = {"speech": None, "monitor": None, "base": 0, "false_alarms": 0, "barge": True,
+          "first_token_at": None, "first_speech_at": None, "streams": []}
 
     def new_speech(replay=()):
         """Start a fresh SpeechStream (and its barge-in monitor on first audio)."""
@@ -406,6 +449,7 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
         st["monitor"] = None
         sp = SpeechStream(on_first_audio=on_first_audio)
         st["speech"] = sp
+        st["streams"].append(sp)
         for p in replay:
             sp.say(p)
         return sp
@@ -444,6 +488,10 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
         audio = mon.wait_for_utterance() if mon else None
         real, said = verify_interruption(audio, " ".join(pieces))
         if real:
+            if mon is not None and mon.speech_end:
+                voice_recognizer.LAST_TURN.update(
+                    speech_end=mon.speech_end, record_stop=mon.record_stop,
+                    stt_done=time.time())
             return said
         st["false_alarms"] += 1
         if mon is not None:
@@ -495,6 +543,7 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
                 return interrupted(said)
         if first_token:
             first_token = False
+            st["first_token_at"] = time.time()
             print(f"[llm] First token after {time.time() - t0:.2f}s")
         raw += token
 
@@ -542,6 +591,7 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
 
     print(f"Cade: {raw}")
     said = finish_speaking()  # block until audio done (or until interrupted)
+    report_latency(t0, st)
     if said is not None:
         return interrupted(said)
     if st["false_alarms"] == 0:
@@ -947,6 +997,9 @@ def cade_loop() -> None:
     startup_sound = os.path.join(os.path.dirname(__file__), "windowsxpstartup.wav")
     print(f"[main] Startup sound path: {startup_sound}")
     startup_proc = play_sound(startup_sound)
+
+    # Warm the OpenAI connections whenever you start talking
+    voice_recognizer.on_speech_start = warm_connections
 
     # Open the webcam once, now, and keep it open: opening it mid-conversation
     # disturbed the webcam mic and broke echo cancellation.

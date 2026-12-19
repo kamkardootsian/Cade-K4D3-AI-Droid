@@ -225,7 +225,8 @@ class SpeechStream:
         self._on_first_audio = on_first_audio
         self._player: Optional[_Player] = None
         self._t_start = time.time()
-        self.first_audio_at: Optional[float] = None
+        self.first_audio_at: Optional[float] = None   # any audio (incl. filler)
+        self.first_speech_at: Optional[float] = None  # first real reply text
         self.text_queued = threading.Event()   # set once any text/clip is queued
         self.spoken: list[str] = []            # text pieces whose audio started
         self._ref_lock = threading.Lock()
@@ -347,6 +348,8 @@ class SpeechStream:
             if pending_label is not None:
                 if pending_label:
                     self.spoken.append(pending_label)
+                    if self.first_speech_at is None:
+                        self.first_speech_at = now
                 pending_label = None
 
             dur = len(item) / (2 * rate)  # type: ignore[arg-type]
