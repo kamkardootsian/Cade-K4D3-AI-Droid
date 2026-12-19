@@ -3,3 +3,4 @@ camera_snapshots/
 .env
 __pycache__/
 *.pyc
+memory/long_term.json
