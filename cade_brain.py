@@ -21,7 +21,7 @@ import queue
  
 from vision_backend import describe_scene
 import voice_recognizer
-from voice_recognizer import listen_and_transcribe_auto, set_stt_language, BargeInMonitor, transcribe
+from voice_recognizer import listen_and_transcribe_auto, set_stt_language, BargeInMonitor, transcribe_scored
 from ai_backend import (
     new_history,
     generate_response,
@@ -323,6 +323,53 @@ def is_stop_phrase(text: str) -> bool:
     return len(raw) <= 12 and any(p in raw for p in STOP_PHRASES_JA)
 
 
+# --- Checking that an interruption was really the user ---
+# A loud sound only *pauses* Cade. Whisper then has to hear real words with
+# decent confidence; otherwise it was echo/noise and Cade resumes.
+BARGE_MIN_LOGPROB = -0.8        # real interruptions scored -0.2..-0.5, echo -0.9..-1.2
+BARGE_MAX_FALSE_ALARMS = 2      # then stop listening for interruptions this reply
+WHISPER_HALLUCINATIONS = [      # things Whisper invents from noise
+    "thanks for watching", "thank you for watching", "subscribe",
+    "see you in the next video", "please like",
+]
+
+
+def _looks_like_echo(said: str, cade_text: str) -> bool:
+    """True if the 'interruption' is just Cade's own words coming back."""
+    fillers = " ".join(ALL_FILLERS)
+    if has_japanese(said):
+        core = said.strip().strip("。、！？!?. ")
+        return not core or core in cade_text or core in fillers
+    words = normalize(said).split()
+    if not words:
+        return True
+    ref = set(normalize(cade_text + " " + fillers).split())
+    overlap = sum(w in ref for w in words) / len(words)
+    return len(words) <= 6 and overlap >= 0.75
+
+
+def verify_interruption(audio, cade_text: str):
+    """Return (is_real, transcript) for audio captured during a barge-in."""
+    if audio is None or not getattr(audio, "size", 0):
+        return False, ""
+    text, logprob, no_speech = transcribe_scored(audio)
+    n = normalize(text)
+    if not text.strip():
+        reason = "no words"
+    elif any(h in n for h in WHISPER_HALLUCINATIONS):
+        reason = "Whisper hallucination"
+    elif is_stop_phrase(text):
+        return True, text
+    elif logprob < BARGE_MIN_LOGPROB:
+        reason = f"low confidence ({logprob:.2f})"
+    elif _looks_like_echo(text, cade_text):
+        reason = "matches Cade's own words"
+    else:
+        return True, text
+    print(f"[barge-in] False alarm: {text!r} ({reason}); resuming.")
+    return False, text
+
+
 def stream_reply_and_speak(history, user_text: str, eye=None,
                            original_user_text: str | None = None) -> str | None:
     """
@@ -332,6 +379,8 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
     - Peeks at the first line for the MODE header.
     - MODE:CHAT (or no header): streams the text straight into TTS.
     - MODE:ACT: buffers silently, then runs handle_action().
+    - A suspected interruption pauses Cade; if Whisper doesn't confirm real
+      words, Cade replays the sentence it was cut off in and carries on.
 
     Returns:
         None            -> Cade finished speaking normally
@@ -342,27 +391,37 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
     mode = None            # None = undecided, "CHAT", "ACT"
     pending = ""           # text received before the mode is decided
     chunker = SentenceChunker()
-    spoken_any = False
     queue_lock = threading.Lock()
-    monitor = None
+    pieces: List[str] = []   # every text piece queued for speech, in order
+    st = {"speech": None, "monitor": None, "base": 0, "false_alarms": 0, "barge": True}
 
-    def on_first_audio():
-        nonlocal monitor
-        if eye:
-            eye.speaking()
-        monitor = BargeInMonitor(speech.playback_level, on_trigger=speech.stop).start()
+    def new_speech(replay=()):
+        """Start a fresh SpeechStream (and its barge-in monitor on first audio)."""
+        def on_first_audio(s=None):
+            if eye:
+                eye.speaking()
+            if st["barge"]:
+                st["monitor"] = BargeInMonitor(sp.playback_level, on_trigger=sp.stop).start()
+        st["monitor"] = None
+        sp = SpeechStream(on_first_audio=on_first_audio)
+        st["speech"] = sp
+        for p in replay:
+            sp.say(p)
+        return sp
 
-    speech = SpeechStream(on_first_audio=on_first_audio)
+    new_speech()
 
     def say(piece: str):
         with queue_lock:
-            speech.say(piece)
+            pieces.append(piece)
+            st["speech"].say(piece)
         print(f"[speak] {piece}")
 
     def filler_timer():
         time.sleep(FILLER_DELAY_S)
         with queue_lock:
-            if speech.text_queued.is_set() or speech.stopped:
+            sp = st["speech"]
+            if sp.text_queued.is_set() or sp.stopped:
                 return
             lang = "ja" if has_japanese(original_user_text or user_text) else "en"
             choices = [p for p in FILLER_PHRASES.get(lang, []) if cached_pcm(p)]
@@ -370,16 +429,67 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
                 return
             phrase = random.choice(choices)
             print(f"[filler] {phrase}")
-            speech.play_clip(cached_pcm(phrase), label="")
+            sp.play_clip(cached_pcm(phrase), label="")
 
     if FILLER_ENABLED:
         threading.Thread(target=filler_timer, daemon=True).start()
 
+    def heard_so_far() -> str:
+        return " ".join(pieces[: st["base"] + len(st["speech"].spoken)]).strip()
+
+    def check_stopped():
+        """Speech was cut off: real interruption -> transcript; false alarm -> resume, None."""
+        mon = st["monitor"]
+        audio = mon.wait_for_utterance() if mon else None
+        real, said = verify_interruption(audio, " ".join(pieces))
+        if real:
+            return said
+        st["false_alarms"] += 1
+        if st["false_alarms"] >= BARGE_MAX_FALSE_ALARMS and st["barge"]:
+            st["barge"] = False
+            print("[barge-in] Too many false alarms; not listening for interruptions "
+                  "for the rest of this reply.")
+        # Replay the sentence that was cut off, then everything after it
+        sp = st["speech"]
+        idx = st["base"] + max(0, len(sp.spoken) - 1)
+        with queue_lock:
+            new_speech(pieces[idx:])
+            st["base"] = idx
+        return None
+
+    def interrupted(said: str) -> str:
+        gen.close()  # stop pulling tokens (history append is skipped)
+        heard = heard_so_far()
+        content = (heard + " [interrupted by user]").strip()
+        if history and history[-1]["role"] == "user":
+            history.append({"role": "assistant", "content": content})
+        elif history and history[-1]["role"] == "assistant":
+            history[-1]["content"] = content   # full reply already stored
+        print(f"[barge-in] User said: {said!r}")
+        return said
+
+    def finish_speaking():
+        """Block until speech is done; handle interruptions. Returns transcript or None."""
+        while True:
+            st["speech"].finish()
+            if not st["speech"].stopped:
+                break
+            said = check_stopped()
+            if said is not None:
+                return said
+        mon = st["monitor"]
+        if mon:
+            mon.stop()
+            mon.wait_for_utterance()
+        return None
+
     gen = generate_response_streaming(history, user_text)
     first_token = True
     for token in gen:
-        if speech.stopped:
-            break
+        if st["speech"].stopped:
+            said = check_stopped()
+            if said is not None:
+                return interrupted(said)
         if first_token:
             first_token = False
             print(f"[llm] First token after {time.time() - t0:.2f}s")
@@ -408,34 +518,13 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
         if mode == "CHAT":
             for piece in chunker.feed(token):
                 say(piece)
-                spoken_any = True
-
-    # ---------- interrupted while generating / speaking ----------
-    def handle_interrupt() -> str:
-        gen.close()  # stop pulling tokens (history append is skipped)
-        heard = " ".join(speech.spoken).strip()
-        # Keep history honest: user msg is already in; record what was said.
-        if history and history[-1]["role"] == "user":
-            history.append({
-                "role": "assistant",
-                "content": (heard + " [interrupted by user]").strip(),
-            })
-        audio = monitor.wait_for_utterance() if monitor else None
-        said = transcribe(audio) if audio is not None and audio.size else ""
-        print(f"[barge-in] User said: {said!r}")
-        return said
-
-    if speech.stopped:
-        return handle_interrupt()
 
     print(f"[llm] Reply complete after {time.time() - t0:.2f}s")
 
     if mode == "ACT":
-        speech.finish()            # let any filler finish
-        if monitor:
-            monitor.stop()
-            if monitor.wait_for_utterance() is not None:
-                return handle_interrupt()
+        said = finish_speaking()   # let any filler finish
+        if said is not None:
+            return interrupted(said)
         _, action, args, _ = parse_model_reply(raw)
         print(f"[stream] MODE:ACT action={action} args={args}")
         return handle_action(action, args, history, original_user_text or user_text, eye)
@@ -445,24 +534,13 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
         chunker.feed(pending)
     for piece in chunker.flush():
         say(piece)
-        spoken_any = True
-    if not spoken_any:
+    if not pieces:
         say("I'm not sure what to say.")
 
     print(f"Cade: {raw}")
-    speech.finish()  # block until audio done (or until interrupted)
-    if speech.stopped:
-        # The full reply is already in history; replace it with what was heard.
-        if history and history[-1]["role"] == "assistant":
-            heard = " ".join(speech.spoken).strip()
-            history[-1]["content"] = (heard + " [interrupted by user]").strip()
-        audio = monitor.wait_for_utterance() if monitor else None
-        said = transcribe(audio) if audio is not None and audio.size else ""
-        print(f"[barge-in] User said: {said!r}")
-        return said
-    if monitor:
-        monitor.stop()
-        monitor.wait_for_utterance()
+    said = finish_speaking()  # block until audio done (or until interrupted)
+    if said is not None:
+        return interrupted(said)
     return None
 
 
@@ -1010,3 +1088,6 @@ if __name__ == "__main__":
         cade_loop()
     except KeyboardInterrupt:
         print("\n[main] Interrupted, exiting.")
+        # Exit immediately: avoids libpulse's assertion spam while audio
+        # threads are still shutting down.
+        os._exit(0)

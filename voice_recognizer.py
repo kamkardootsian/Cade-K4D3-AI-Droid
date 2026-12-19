@@ -224,8 +224,17 @@ def set_stt_language(lang: str) -> None:
 
 def _transcribe_audio(audio: np.ndarray) -> str:
     """Run faster-whisper on a numpy audio array."""
-    if audio.size == 0:
-        return ""
+    return transcribe_scored(audio)[0]
+
+
+def transcribe_scored(audio: np.ndarray):
+    """
+    Transcribe and also return Whisper's confidence:
+        (text, avg_logprob, max_no_speech_prob)
+    avg_logprob near 0 = confident; below about -0.8 = probably noise/echo.
+    """
+    if audio is None or audio.size == 0:
+        return "", -10.0, 1.0
 
     print("[whisper] Transcribing...")
     t0 = time.time()
@@ -235,6 +244,10 @@ def _transcribe_audio(audio: np.ndarray) -> str:
         beam_size=1,
         language=CURRENT_STT_LANGUAGE,
         vad_filter=True,
+        # No temperature-fallback retries: on noisy audio they made Whisper
+        # take 5-15 s and usually invented text anyway.
+        temperature=0.0,
+        condition_on_previous_text=False,
         initial_prompt=(
         "The robot's name is k4d3, known as k4 or Cade. "
         "The user is likely to say the word 'Hey Cade', 'Hello Cade', or 'Hey k4' clearly. "
@@ -263,7 +276,13 @@ def _transcribe_audio(audio: np.ndarray) -> str:
                 f"(p={seg.avg_logprob:.2f}, no_speech={seg.no_speech_prob:.2f}) {seg.text}"
             )
 
-    return text
+    if segments:
+        total = sum(max(s.end - s.start, 0.01) for s in segments)
+        logprob = sum(s.avg_logprob * max(s.end - s.start, 0.01) for s in segments) / total
+        no_speech = max(s.no_speech_prob for s in segments)
+    else:
+        logprob, no_speech = -10.0, 1.0
+    return text, logprob, no_speech
 
 
 def transcribe(audio: np.ndarray) -> str:
@@ -356,10 +375,10 @@ class BargeInMonitor:
                     pre_roll.append(mono)
 
                     if time.time() - t0 < BARGE_GRACE_S:
-                        # learning only
+                        # learning only (user is assumed quiet as Cade starts):
+                        # adapt both ways, so a louder echo is learned quickly
                         if ref > 0.01:
-                            r = mic / ref
-                            _echo_gain = 0.8 * _echo_gain + 0.2 * r if r < _echo_gain else _echo_gain
+                            _echo_gain = 0.7 * _echo_gain + 0.3 * (mic / ref)
                         continue
 
                     expected = _echo_gain * ref
