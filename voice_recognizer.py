@@ -360,7 +360,7 @@ class BargeInMonitor:
                         continue
 
                     expected = _echo_gain * ref
-                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD * 2)
+                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD * 1.5)
                     if mic > threshold:
                         loud_blocks += 1
                         if loud_blocks >= need:

@@ -30,7 +30,7 @@ AEC_SINK = "echo-cancel-sink"
 #   "hat"    : the WM8960 hat mics inside the head (left + right)
 #   "webcam" : the USB webcam's mic under the eye
 # Override without editing: CADE_MIC=webcam ./start_cade.sh
-MIC = os.environ.get("CADE_MIC", "hat").lower()
+MIC = os.environ.get("CADE_MIC", "webcam").lower()   # webcam measured ~4x better than hat
 
 # For the stereo hat mic: "left", "right", or "both" (average of the two)
 MIC_CHANNEL = os.environ.get("CADE_MIC_CHANNEL", "both").lower()
@@ -43,11 +43,12 @@ RAW_INPUT_DEVICE = MIC_DEVICES.get(MIC, MIC)
 
 # "Someone is talking" level for each mic (block RMS). Must sit clearly above
 # that mic's background noise and below your voice; audio_check.py suggests one.
-# Measured on the Pi: hat noise ~0.01 / voice ~0.08; webcam noise ~0.07 / voice ~0.22.
+# Measured on the Pi: hat noise ~0.01 / voice ~0.08; webcam noise ~0.07 / voice ~0.22;
+# echo-cancelled webcam: noise ~0.005, Cade's leftover echo ~0.055, voice ~0.31.
 SILENCE_THRESHOLDS = {
     "hat": 0.05,
     "webcam": 0.13,
-    "aec": 0.05,     # echo-cancelled mic (noise suppression lowers the floor); re-measure
+    "aec": 0.12,     # echo-cancelled mic: above Cade's leftover echo, below your voice
 }
 
 
