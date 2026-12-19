@@ -284,7 +284,9 @@ def transcribe(audio: np.ndarray) -> str:
 # an interruption and it cut itself off. Run audio_check.py to measure.
 BARGE_IN_ENABLED = AEC_ACTIVE
 BARGE_BLOCK_S = 0.05        # mic analysis block
-BARGE_HOLD_S = 0.25         # need this much continuous "loud" audio to trigger
+BARGE_HOLD_S = 0.25         # need this much "loud" audio ...
+BARGE_WINDOW_S = 0.4        # ... within this window (speech dips between syllables)
+BARGE_DEBUG = True          # print live mic levels while Cade talks (for tuning)
 BARGE_GRACE_S = 0.4         # ignore the first moments of playback (learn echo)
 BARGE_MARGIN = 2.0          # mic must exceed expected echo by this factor
 BARGE_MIN_RMS = 0.02        # and be at least this loud in absolute terms
@@ -339,8 +341,9 @@ class BargeInMonitor:
         n = int(sr * BARGE_BLOCK_S)
         t0 = time.time()
         pre_roll = deque(maxlen=int(round(0.4 / BARGE_BLOCK_S)))
-        loud_blocks = 0
         need = max(1, int(round(BARGE_HOLD_S / BARGE_BLOCK_S)))
+        recent = deque(maxlen=max(need, int(round(BARGE_WINDOW_S / BARGE_BLOCK_S))))
+        dbg_t, dbg_max, dbg_thr = time.time(), 0.0, 0.0
 
         try:
             with stream:
@@ -360,10 +363,19 @@ class BargeInMonitor:
                         continue
 
                     expected = _echo_gain * ref
-                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD * 1.5)
-                    if mic > threshold:
-                        loud_blocks += 1
-                        if loud_blocks >= need:
+                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD)
+                    loud = mic > threshold
+                    recent.append(loud)
+
+                    if BARGE_DEBUG:
+                        dbg_max, dbg_thr = max(dbg_max, mic), max(dbg_thr, threshold)
+                        if time.time() - dbg_t >= 1.0:
+                            print(f"[barge-in] listening: mic max {dbg_max:.3f} / "
+                                  f"threshold {dbg_thr:.3f} (echo gain {_echo_gain:.2f})")
+                            dbg_t, dbg_max, dbg_thr = time.time(), 0.0, 0.0
+
+                    if loud:
+                        if sum(recent) >= need:
                             print(f"[barge-in] Interrupted! mic={mic:.3f} echo~{expected:.3f} "
                                   f"(gain {_echo_gain:.2f})")
                             self.triggered.set()
@@ -371,7 +383,6 @@ class BargeInMonitor:
                                 self._on_trigger()
                             break
                     else:
-                        loud_blocks = 0
                         # Learn echo gain: fall fast, rise slowly
                         if ref > 0.01:
                             r = mic / ref

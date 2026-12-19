@@ -178,9 +178,16 @@ def is_shutdown(text: str) -> bool:
     if not norm:
         return False
  
+    # "standby mode" is often misheard as "understand by mode": accept
+    # "stand by mode" / "standby mode" even glued to the end of another word.
+    if re.search(r"stand ?by mode", norm):
+        return True
+
+    padded = f" {norm} "
     for phrase in SHUTDOWN_PHRASES:
         phrase_norm = normalize(phrase)
-        if phrase_norm and phrase_norm in norm:
+        # whole words only: "understand by" must not match "stand by"
+        if phrase_norm and f" {phrase_norm} " in padded:
             return True
  
     return False
