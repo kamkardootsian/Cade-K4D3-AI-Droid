@@ -1,16 +1,17 @@
 """
 audio_check.py
 
-Measures how loud Cade's own voice is at the mic compared to *your* voice,
-using the same devices Cade uses (echo-cancelled if available).
+Measures how loud Cade's own voice is at each mic compared to *your* voice,
+so you can pick the mic that hears you best and Cade least.
 
-    python audio_check.py                 # with echo cancellation (if set up)
-    CADE_AEC=off python audio_check.py    # raw mic, for comparison
+    python audio_check.py                 # every raw mic + channel, side by side
+                                          # (or the echo-cancelled mic, if set up)
+    CADE_AEC=off python audio_check.py    # force raw mics even if AEC is set up
 
-Steps (about 15 seconds):
+All mics record at the same time (about 15 seconds):
   1. 2 s of silence           -> background noise level
-  2. plays the startup chime  -> how much of the speaker leaks into the mic
-  3. you talk for 4 s         -> your voice level
+  2. plays the startup chime  -> how much of the speaker leaks into each mic
+  3. you talk for 4 s         -> your voice level at each mic
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import os
 import subprocess
+import threading
 import time
 import wave
 from pathlib import Path
@@ -25,95 +27,199 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
-from audio_config import AEC_ACTIVE, INPUT_DEVICE, APLAY_DEVICE_ARGS
+from audio_config import AEC_ACTIVE, APLAY_DEVICE_ARGS
 
 ROOT = Path(__file__).resolve().parent
 CHIME = ROOT / "windowsxpstartup.wav"
 BLOCK_S = 0.1
 
 
-def open_mic():
-    for sr in (48000, 16000, 44100):
-        for ch in (1, 2):
+# ---------- which mics to test ----------
+
+def friendly(name: str, ch: int, nch: int) -> str:
+    low = name.lower()
+    if "wm8960" in low:
+        base = "hat mic"
+        return f"{base} {'left' if ch == 0 else 'right'}" if nch == 2 else f"{base} ch{ch}"
+    if "camera" in low or "usb" in low:
+        return "webcam mic" if nch == 1 else f"webcam mic ch{ch}"
+    return f"{name.split(':')[0]} ch{ch}"
+
+
+def candidates():
+    """List of (device, n_channels, [labels per channel])."""
+    if AEC_ACTIVE:
+        return [("pulse", 1, ["echo-cancelled mic"])]
+    out = []
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] > 0 and "(hw:" in d["name"]:
+            n = min(int(d["max_input_channels"]), 2)
+            out.append((i, n, [friendly(d["name"], c, n) for c in range(n)]))
+    return out
+
+
+# ---------- recording ----------
+
+class MicRecorder:
+    """Records one device in a background thread; keeps per-block RMS per channel."""
+
+    def __init__(self, device, nch, labels):
+        self.device, self.nch, self.labels = device, nch, labels
+        self.stream, self.sr = self._open()
+        self.phase = None
+        self.data = {}      # phase -> list of (rms per ch, peak per ch)
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def _open(self):
+        for sr in (48000, 44100, 16000):
             try:
                 with open(os.devnull, "w") as dn, contextlib.redirect_stderr(dn):
-                    s = sd.InputStream(device=INPUT_DEVICE, samplerate=sr, channels=ch,
+                    s = sd.InputStream(device=self.device, samplerate=sr, channels=self.nch,
                                        dtype="float32", blocksize=int(sr * BLOCK_S))
                 return s, sr
             except Exception:
                 continue
-    raise SystemExit(f"Could not open mic device {INPUT_DEVICE!r}")
+        raise RuntimeError(f"could not open {self.device!r}")
+
+    def start(self):
+        self.stream.start()
+        self._t.start()
+
+    def _run(self):
+        n = int(self.sr * BLOCK_S)
+        while not self._stop.is_set():
+            block, _ = self.stream.read(n)
+            if self.phase is None:
+                continue
+            block = block.reshape(len(block), -1)
+            rms = np.sqrt(np.mean(block ** 2, axis=0))
+            peak = np.max(np.abs(block), axis=0)
+            self.data.setdefault(self.phase, []).append((rms, peak))
+
+    def stop(self):
+        self._stop.set()
+        self._t.join(timeout=1)
+        self.stream.stop()
+        self.stream.close()
+
+    def stats(self, phase, ch):
+        rows = self.data.get(phase, [])
+        rms = np.array([r[ch] for r, _ in rows]) if rows else np.zeros(1)
+        peak = max((float(p[ch]) for _, p in rows), default=0.0)
+        return rms, peak
 
 
-def record(stream, sr, seconds):
-    """Return per-block RMS values and overall peak."""
-    n = int(sr * BLOCK_S)
-    rms, peak = [], 0.0
-    for _ in range(int(seconds / BLOCK_S)):
-        block, _ = stream.read(n)
-        mono = block.mean(axis=1) if block.ndim > 1 else block.flatten()
-        rms.append(float(np.sqrt(np.mean(mono ** 2))))
-        peak = max(peak, float(np.max(np.abs(mono))))
-    return np.array(rms), peak
-
-
-def loud(rms):
-    """Typical level while sound is present (80th percentile of blocks)."""
-    return float(np.percentile(rms, 80)) if len(rms) else 0.0
-
-
-def db(ratio):
-    return 20 * np.log10(max(ratio, 1e-9))
+def mixer_report():
+    """Show the WM8960 settings that affect clipping before the Capture knob."""
+    controls = ["Capture", "ALC Function", "Left Input Boost Mixer LINPUT1",
+                "Right Input Boost Mixer RINPUT1", "Left Input Mixer Boost",
+                "Right Input Mixer Boost", "ADC PCM"]
+    print("WM8960 input settings:")
+    for c in controls:
+        try:
+            out = subprocess.run(["amixer", "-c", "0", "sget", c],
+                                 capture_output=True, text=True, timeout=3).stdout
+        except Exception:
+            continue
+        vals = [l.strip() for l in out.splitlines()
+                if l.strip().startswith(("Front Left", "Mono", "Item0"))]
+        if vals:
+            print(f"  {c:32s} {vals[0]}")
+    print()
 
 
 def main():
-    print(f"Echo cancellation: {'ON' if AEC_ACTIVE else 'OFF'}  (mic device: {INPUT_DEVICE!r})\n")
     if not CHIME.exists():
         raise SystemExit(f"Missing {CHIME}")
     with wave.open(str(CHIME)) as w:
         chime_s = w.getnframes() / w.getframerate()
 
-    stream, sr = open_mic()
-    with stream:
-        print("1/3  Stay quiet for 2 seconds...")
-        noise_rms, noise_peak = record(stream, sr, 2.0)
+    print(f"Echo cancellation: {'ON' if AEC_ACTIVE else 'OFF'}\n")
+    mixer_report()
 
-        print("2/3  Playing the startup chime (stay quiet)...")
-        p = subprocess.Popen(["aplay", "-q", *APLAY_DEVICE_ARGS, str(CHIME)],
-                             stderr=subprocess.DEVNULL)
-        echo_rms, echo_peak = record(stream, sr, chime_s + 0.3)
-        p.wait()
+    recs = []
+    for dev, n, labels in candidates():
+        try:
+            recs.append(MicRecorder(dev, n, labels))
+            print(f"Testing: {', '.join(labels)}  (device {dev!r})")
+        except RuntimeError as e:
+            print(f"Skipping device {dev!r}: {e}")
+    if not recs:
+        raise SystemExit("No mics could be opened.")
+    print()
+    for r in recs:
+        r.start()
 
-        input("3/3  Press Enter, then say something at normal volume for 4 seconds "
-              "(e.g. 'Hey K4, what's the weather like today?')...")
-        stream.read(stream.read_available)  # drop audio buffered while waiting
-        voice_rms, voice_peak = record(stream, sr, 4.0)
+    def phase(name, seconds):
+        for r in recs:
+            r.phase = name
+        time.sleep(seconds)
+        for r in recs:
+            r.phase = None
 
-    noise, echo, voice = float(np.median(noise_rms)), loud(echo_rms), loud(voice_rms)
-    print("\n================ RESULTS ================")
-    print(f"Background noise : {noise:.4f}")
-    print(f"Cade's echo      : {echo:.4f}   (peak {echo_peak:.2f})")
-    print(f"Your voice       : {voice:.4f}   (peak {voice_peak:.2f})")
-    ratio = voice / max(echo, 1e-6)
-    print(f"Voice vs echo    : {ratio:.2f}x  ({db(ratio):+.1f} dB)")
-    print("=========================================")
+    print("1/3  Stay quiet for 2 seconds...")
+    phase("noise", 2.0)
 
-    if max(echo_peak, voice_peak) > 0.98:
-        print("! CLIPPING: the mic is maxing out. Echo cancellation can't undo that.")
-        print("  Lower the mic gain:   amixer -c 0 sset Capture 70%")
-        print("  and/or speaker:       amixer -c 0 sset Speaker 85%   (then re-run)")
-    if ratio >= 2.0:
+    print("2/3  Playing the startup chime (stay quiet)...")
+    p = subprocess.Popen(["aplay", "-q", *APLAY_DEVICE_ARGS, str(CHIME)],
+                         stderr=subprocess.DEVNULL)
+    phase("echo", chime_s + 0.3)
+    p.wait()
+
+    input("3/3  Press Enter, then talk at normal volume for 4 seconds, from where you'd\n"
+          "     usually stand (e.g. 'Hey K4, what's the weather like today?')...")
+    phase("voice", 4.0)
+    for r in recs:
+        r.stop()
+
+    # ---------- results ----------
+    rows = []
+    for r in recs:
+        for ch, label in enumerate(r.labels):
+            noise_rms, _ = r.stats("noise", ch)
+            echo_rms, echo_pk = r.stats("echo", ch)
+            voice_rms, voice_pk = r.stats("voice", ch)
+            noise = float(np.median(noise_rms))
+            echo = float(np.percentile(echo_rms, 80))
+            voice = float(np.percentile(voice_rms, 80))
+            rows.append(dict(label=label, dev=r.device, ch=ch, nch=r.nch, noise=noise,
+                             echo=echo, echo_pk=echo_pk, voice=voice, voice_pk=voice_pk,
+                             ratio=voice / max(echo, 1e-6)))
+
+    print("\n" + "=" * 78)
+    print(f"{'mic':20s} {'noise':>7s} {'echo':>7s} {'(peak)':>7s} {'voice':>7s} {'(peak)':>7s}"
+          f" {'voice/echo':>11s}")
+    print("-" * 78)
+    for x in rows:
+        clip = " CLIP" if max(x["echo_pk"], x["voice_pk"]) > 0.98 else ""
+        print(f"{x['label']:20s} {x['noise']:7.4f} {x['echo']:7.4f} {x['echo_pk']:7.2f}"
+              f" {x['voice']:7.4f} {x['voice_pk']:7.2f} {x['ratio']:9.2f}x{clip}")
+    print("=" * 78)
+
+    best = max(rows, key=lambda x: (max(x["echo_pk"], x["voice_pk"]) <= 0.98, x["ratio"]))
+    print(f"\nBest mic: {best['label']}  (voice is {best['ratio']:.2f}x Cade's echo)")
+    if AEC_ACTIVE:
+        pass
+    elif "webcam" in best["label"]:
+        print("  To use it:  set MIC = \"webcam\" in audio_config.py")
+    elif "hat" in best["label"] and best["nch"] == 2:
+        side = "left" if best["ch"] == 0 else "right"
+        print(f"  To use it:  set MIC = \"hat\" and MIC_CHANNEL = \"{side}\" in audio_config.py")
+
+    if max(best["echo_pk"], best["voice_pk"]) > 0.98:
+        print("! Even the best mic clips while Cade talks. Lower SPEAKER_VOLUME in start_cade.sh "
+              "(try 80%), or the boost/ALC settings above if this is the hat mic.")
+    if best["ratio"] >= 2.0:
         print("OK: your voice is clearly louder than Cade's echo. Interrupting should work.")
-    elif ratio >= 1.0:
-        print("BORDERLINE: interrupting may work if you speak up. Try lowering the speaker a bit.")
+    elif best["ratio"] >= 1.0:
+        print("BORDERLINE: interrupting may work if you speak up; echo cancellation will help.")
     else:
-        print("NO: Cade's echo is louder than you. Interrupting would trigger on itself.")
-        if not AEC_ACTIVE:
-            print("  Set up echo cancellation:  ./setup_echo_cancel.sh")
-    if voice < 0.05:
-        print(f"Note: your voice ({voice:.3f}) is below SILENCE_THRESHOLD (0.05) in "
-              "voice_recognizer.py. Lower it to about "
-              f"{max(noise * 3, voice * 0.4):.3f} or Cade may not notice you talking.")
+        print("Cade's echo is still louder than you on every mic. Echo cancellation is needed "
+              "for interrupting (./setup_echo_cancel.sh).")
+    if best["voice"] > 0:
+        thr = max(best["noise"] * 3, best["voice"] * 0.4)
+        print(f"Suggested SILENCE_THRESHOLD for this mic (voice_recognizer.py): {thr:.3f}")
 
 
 if __name__ == "__main__":

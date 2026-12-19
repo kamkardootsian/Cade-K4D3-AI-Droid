@@ -18,7 +18,7 @@ MODEL_NAME = "tiny"  # or "base.en" etc. if Pi 5 can handle it
 
 # Audio device: echo-cancelled PipeWire mic if set up, else raw WM8960 (index 0).
 # See audio_config.py / setup_echo_cancel.sh.
-from audio_config import INPUT_DEVICE, AEC_ACTIVE
+from audio_config import INPUT_DEVICE, AEC_ACTIVE, to_mono
 INPUT_DEVICE_INDEX = INPUT_DEVICE
 
 # VAD-ish settings
@@ -159,7 +159,7 @@ def _record_until_silence() -> np.ndarray:
                     print("[record] Warning: buffer overflowed.")
 
                 # Downmix to mono if needed
-                mono = block.mean(axis=1) if block.ndim > 1 else block.flatten()
+                mono = to_mono(block)
                 level = rms(mono)
 
                 if not speech_started:
@@ -346,7 +346,7 @@ class BargeInMonitor:
                 # ---- watch for interruption ----
                 while not self._stop.is_set():
                     block, _ = stream.read(n)
-                    mono = block.mean(axis=1) if block.ndim > 1 else block.flatten()
+                    mono = to_mono(block)
                     mic = float(np.sqrt(np.mean(mono ** 2))) if mono.size else 0.0
                     ref = self._playback_level()
                     pre_roll.append(mono)
@@ -388,7 +388,7 @@ class BargeInMonitor:
                 start = time.time()
                 while time.time() - start < MAX_RECORD_TIME:
                     block, _ = stream.read(n)
-                    mono = block.mean(axis=1) if block.ndim > 1 else block.flatten()
+                    mono = to_mono(block)
                     chunks.append(mono)
                     level = float(np.sqrt(np.mean(mono ** 2))) if mono.size else 0.0
                     if level > SILENCE_THRESHOLD:

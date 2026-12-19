@@ -26,7 +26,20 @@ AEC_MODE = os.environ.get("CADE_AEC", "auto").lower()
 AEC_SOURCE = "echo-cancel-source"   # node names created by setup_echo_cancel.sh
 AEC_SINK = "echo-cancel-sink"
 
-RAW_INPUT_DEVICE = 0   # hw:0,0 = WM8960 (from sd.query_devices())
+# ---- Which mic Cade listens with (run audio_check.py to compare) ----
+#   "hat"    : the WM8960 hat mics inside the head (left + right)
+#   "webcam" : the USB webcam's mic under the eye
+# Override without editing: CADE_MIC=webcam ./start_cade.sh
+MIC = os.environ.get("CADE_MIC", "hat").lower()
+
+# For the stereo hat mic: "left", "right", or "both" (average of the two)
+MIC_CHANNEL = os.environ.get("CADE_MIC_CHANNEL", "both").lower()
+
+MIC_DEVICES = {
+    "hat": 0,                    # hw:0,0 = WM8960
+    "webcam": "HD Web Camera",   # matched by name, so USB order doesn't matter
+}
+RAW_INPUT_DEVICE = MIC_DEVICES.get(MIC, MIC)
 
 
 def _pactl_list(kind: str) -> str:
@@ -65,4 +78,17 @@ if AEC_ACTIVE:
 else:
     INPUT_DEVICE = RAW_INPUT_DEVICE
     APLAY_DEVICE_ARGS = []
-    print("[audio] Echo cancellation OFF (raw WM8960 mic)")
+    print(f"[audio] Echo cancellation OFF (raw mic: {MIC}, channel: {MIC_CHANNEL})")
+
+_CHANNEL_INDEX = {"left": 0, "right": 1}.get(MIC_CHANNEL)
+
+
+def to_mono(block):
+    """Turn a (frames, channels) mic block into mono, honoring MIC_CHANNEL."""
+    if block.ndim == 1:
+        return block
+    if block.shape[1] == 1:
+        return block[:, 0]
+    if _CHANNEL_INDEX is not None and not AEC_ACTIVE and block.shape[1] > _CHANNEL_INDEX:
+        return block[:, _CHANNEL_INDEX]
+    return block.mean(axis=1)

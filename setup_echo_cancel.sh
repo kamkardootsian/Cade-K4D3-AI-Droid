@@ -7,8 +7,11 @@
 #   echo-cancel-source : the cleaned-up mic   (Cade records from this)
 #   echo-cancel-sink   : the speaker it plays to (Cade plays through this)
 #
-# Run once as your normal user (NOT with sudo):   ./setup_echo_cancel.sh
-# Undo:                                            ./setup_echo_cancel.sh --remove
+# Run once as your normal user (NOT with sudo):
+#   ./setup_echo_cancel.sh          # use the hat mic (WM8960)
+#   ./setup_echo_cancel.sh webcam   # use the USB webcam's mic
+# Undo:
+#   ./setup_echo_cancel.sh --remove
 
 set -e
 
@@ -37,10 +40,16 @@ rm -f "$CONF"
 restart_pipewire
 
 SINK=$(pactl list short sinks | awk 'tolower($2) ~ /wm8960/ {print $2; exit}')
-SOURCE=$(pactl list short sources | awk 'tolower($2) ~ /wm8960/ && $2 !~ /monitor/ {print $2; exit}')
+MIC_CHOICE="${1:-hat}"
+if [ "$MIC_CHOICE" = "webcam" ]; then
+    MIC_PATTERN="camera|usb"
+else
+    MIC_PATTERN="wm8960"
+fi
+SOURCE=$(pactl list short sources | awk -v pat="$MIC_PATTERN" 'tolower($2) ~ pat && $2 !~ /monitor/ {print $2; exit}')
 
 if [ -z "$SINK" ] || [ -z "$SOURCE" ]; then
-    echo "Couldn't find the WM8960 in PipeWire. Here's what PipeWire sees:"
+    echo "Couldn't find the speaker or the '$MIC_CHOICE' mic in PipeWire. Here's what it sees:"
     echo "--- sinks ---";   pactl list short sinks
     echo "--- sources ---"; pactl list short sources
     exit 1
