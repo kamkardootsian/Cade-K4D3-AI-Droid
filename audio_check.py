@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
-from audio_config import AEC_ACTIVE, APLAY_DEVICE_ARGS
+from audio_config import AEC_ACTIVE, AEC_SINK, USE_PACAT, wav_player_cmd
 
 ROOT = Path(__file__).resolve().parent
 CHIME = ROOT / "windowsxpstartup.wav"
@@ -123,6 +123,48 @@ class MicRecorder:
         return rms, peak
 
 
+def _pactl(*args) -> str:
+    try:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return ""
+
+
+def chime_sink(pid: int) -> str | None:
+    """Which PipeWire sink is the chime player's stream connected to?"""
+    time.sleep(0.8)  # let the stream appear
+    sinks = {}
+    for line in _pactl("list", "short", "sinks").splitlines():
+        parts = line.split("\t")
+        if len(parts) > 1:
+            sinks[parts[0]] = parts[1]
+    sink_id, found = None, None
+    for line in _pactl("list", "sink-inputs").splitlines() + ["Sink Input #end"]:
+        line = line.strip()
+        if line.startswith("Sink Input #"):
+            if found:
+                return sinks.get(sink_id, sink_id)
+            sink_id, found = None, False
+        elif line.startswith("Sink:"):
+            sink_id = line.split(":", 1)[1].strip()
+        elif "application.process.id" in line and f'"{pid}"' in line:
+            found = True
+    return None
+
+
+def print_pipewire_volumes():
+    """Volumes above 100% boost the signal and can cause clipping."""
+    print("PipeWire volumes:")
+    for kind, cmd in (("sources", "get-source-volume"), ("sinks", "get-sink-volume")):
+        for line in _pactl("list", "short", kind).splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2 or parts[1].endswith(".monitor"):
+                continue
+            vol = _pactl(cmd, parts[1]).splitlines()
+            pct = [w for w in (vol[0].split() if vol else []) if w.endswith("%")]
+            print(f"  {kind[:-1]:6s} {parts[1][:60]:60s} {pct[0] if pct else '?'}")
+
+
 def mixer_report():
     """Show the WM8960 settings that affect clipping before the Capture knob."""
     controls = ["Capture", "ALC Function", "Left Input Boost Mixer LINPUT1",
@@ -175,8 +217,9 @@ def main():
     phase("noise", 2.0)
 
     print("2/3  Playing the startup chime (stay quiet)...")
-    p = subprocess.Popen(["aplay", "-q", *APLAY_DEVICE_ARGS, str(CHIME)],
-                         stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(wav_player_cmd(str(CHIME)), stderr=subprocess.DEVNULL)
+    routing = {}
+    threading.Thread(target=lambda: routing.update(sink=chime_sink(p.pid)), daemon=True).start()
     phase("echo", chime_s + 0.3)
     p.wait()
 
@@ -210,6 +253,14 @@ def main():
               f" {x['voice']:7.4f} {x['voice_pk']:7.2f} {x['ratio']:9.2f}x{clip}")
     print("=" * 78)
 
+    if AEC_ACTIVE:
+        sink = routing.get("sink") or "unknown"
+        print(f"\nChime played through: {sink}  (player: {'paplay' if USE_PACAT else 'aplay'})")
+        if sink != AEC_SINK:
+            print(f"! It should be {AEC_SINK}. If it isn't, the echo canceller never hears what "
+                  "Cade plays, so it can't remove it.")
+        print_pipewire_volumes()
+
     best = max(rows, key=lambda x: (max(x["echo_pk"], x["voice_pk"]) <= 0.98, x["ratio"]))
     print(f"\nBest mic: {best['label']}  (voice is {best['ratio']:.2f}x Cade's echo)")
     if AEC_ACTIVE:
@@ -228,9 +279,13 @@ def main():
     elif best["ratio"] >= 1.0:
         print("BORDERLINE: interrupting may work if you speak up; echo cancellation will help.")
     else:
-        arg = " webcam" if "webcam" in best["label"] else ""
-        print("Cade's echo is still louder than you on every mic. Echo cancellation is needed "
-              f"for interrupting (./setup_echo_cancel.sh{arg}).")
+        if AEC_ACTIVE:
+            print("Cade's echo is still louder than you even with echo cancellation. "
+                  "Paste these results to Claude.")
+        else:
+            arg = " webcam" if "webcam" in best["label"] else ""
+            print("Cade's echo is still louder than you on every mic. Echo cancellation is needed "
+                  f"for interrupting (./setup_echo_cancel.sh{arg}).")
     if best["voice"] > 0:
         # well above the noise, well below the voice
         thr = min(max(best["noise"] * 2, best["voice"] * 0.4), best["voice"] * 0.6)

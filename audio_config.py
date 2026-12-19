@@ -89,6 +89,29 @@ else:
     APLAY_DEVICE_ARGS = []
     print(f"[audio] Echo cancellation OFF (raw mic: {MIC}, channel: {MIC_CHANNEL})")
 
+# With echo cancellation, play through the echo-cancel speaker *explicitly*
+# (pacat/paplay name the device), so the canceller always gets the reference
+# audio it subtracts. Relying on PULSE_SINK alone isn't guaranteed.
+USE_PACAT = AEC_ACTIVE and bool(shutil.which("pacat")) and bool(shutil.which("paplay"))
+
+
+def raw_player_cmd(rate: int, aplay_extra=()) -> list:
+    """Command that plays raw S16_LE mono PCM from stdin at `rate`."""
+    if USE_PACAT:
+        return ["pacat", "--playback", f"--device={AEC_SINK}", "--format=s16le",
+                f"--rate={rate}", "--channels=1", "--latency-msec=60",
+                "--client-name=Cade", "--stream-name=Cade voice"]
+    return ["aplay", "-q", *APLAY_DEVICE_ARGS, "-t", "raw", "-f", "S16_LE",
+            "-r", str(rate), "-c", "1", *aplay_extra, "-"]
+
+
+def wav_player_cmd(path: str) -> list:
+    """Command that plays a WAV file through Cade's speaker."""
+    if USE_PACAT:
+        return ["paplay", f"--device={AEC_SINK}", path]
+    return ["aplay", "-q", *APLAY_DEVICE_ARGS, path]
+
+
 _CHANNEL_INDEX = {"left": 0, "right": 1}.get(MIC_CHANNEL)
 
 if os.environ.get("CADE_SILENCE_THRESHOLD"):

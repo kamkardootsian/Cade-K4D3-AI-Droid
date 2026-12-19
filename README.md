@@ -251,7 +251,7 @@ Cade now streams every stage so it starts talking while it is still thinking:
 6. The LCD eye animates on a background thread so it never delays audio.
 
 Latency is logged on every turn: `[llm] First token after …`, `[tts] First audio after …`.
-Tuning knobs: `TRAILING_SILENCE` / `PRE_ROLL` (voice_recognizer.py), `FIRST_CHUNK_MIN_CHARS` (cade_brain.py), `APLAY_CMD` device (tts_backend.py).
+Tuning knobs: `TRAILING_SILENCE` / `PRE_ROLL` (voice_recognizer.py), `FIRST_CHUNK_MIN_CHARS` (cade_brain.py), speaker/mic devices (audio_config.py).
 
 🛑 Interrupting Cade (barge-in)
 

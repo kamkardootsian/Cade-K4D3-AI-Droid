@@ -39,7 +39,7 @@ import numpy as np
 
 from openai import OpenAI
 
-from audio_config import APLAY_DEVICE_ARGS
+from audio_config import raw_player_cmd
 
 # ---------- CONFIG ----------
 
@@ -53,17 +53,8 @@ PCM_RATE = 24000
 PCM_FORMAT = "S16_LE"
 PCM_CHANNELS = 1
 
-# aplay reading raw PCM from stdin. Add "-D", "plughw:2,0" if you need a
-# specific card (your WM8960 looks like card 2 in start_cade.sh).
-APLAY_CMD = [
-    "aplay", "-q", *APLAY_DEVICE_ARGS,   # echo-cancel speaker if set up
-    "-t", "raw",
-    "-f", PCM_FORMAT,
-    "-r", str(PCM_RATE),
-    "-c", str(PCM_CHANNELS),
-    "--buffer-time=100000",   # 100 ms ALSA buffer: low latency, still glitch-free
-    "-",
-]
+# The playback command (aplay, or pacat into the echo-cancel speaker) is built
+# by audio_config.raw_player_cmd(). Change devices there, not here.
 
 STREAM_CHUNK_BYTES = 2400  # 50 ms of audio per write
 
@@ -158,11 +149,10 @@ def _synth_stream(text: str) -> tuple[Iterator[bytes], int]:
 # ---------- PLAYER ----------
 
 class _Player:
-    """A single aplay process fed raw PCM via stdin."""
+    """A single player process (aplay, or pacat with echo cancellation) fed raw PCM via stdin."""
 
     def __init__(self, rate: int = PCM_RATE):
-        cmd = list(APLAY_CMD)
-        cmd[cmd.index("-r") + 1] = str(rate)
+        cmd = raw_player_cmd(rate, aplay_extra=["--buffer-time=100000"])
         self.rate = rate
         # bufsize=0: unbuffered, so nothing is left to flush into a dead pipe
         self.proc = subprocess.Popen(
