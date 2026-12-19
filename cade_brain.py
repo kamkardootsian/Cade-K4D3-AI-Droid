@@ -19,9 +19,10 @@ import time
 import threading
 import queue
  
-from vision_backend import describe_scene
+from vision_backend import describe_scene, start_camera
 import voice_recognizer
-from voice_recognizer import listen_and_transcribe_auto, set_stt_language, BargeInMonitor, transcribe_scored
+from voice_recognizer import (listen_and_transcribe_auto, set_stt_language, BargeInMonitor,
+                              transcribe_scored, note_false_alarm, relax_false_alarm_floor)
 from ai_backend import (
     new_history,
     generate_response,
@@ -445,6 +446,8 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
         if real:
             return said
         st["false_alarms"] += 1
+        if mon is not None:
+            note_false_alarm(mon.trigger_level)
         if st["false_alarms"] >= BARGE_MAX_FALSE_ALARMS and st["barge"]:
             st["barge"] = False
             print("[barge-in] Too many false alarms; not listening for interruptions "
@@ -541,6 +544,8 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
     said = finish_speaking()  # block until audio done (or until interrupted)
     if said is not None:
         return interrupted(said)
+    if st["false_alarms"] == 0:
+        relax_false_alarm_floor()
     return None
 
 
@@ -942,6 +947,13 @@ def cade_loop() -> None:
     startup_sound = os.path.join(os.path.dirname(__file__), "windowsxpstartup.wav")
     print(f"[main] Startup sound path: {startup_sound}")
     startup_proc = play_sound(startup_sound)
+
+    # Open the webcam once, now, and keep it open: opening it mid-conversation
+    # disturbed the webcam mic and broke echo cancellation.
+    try:
+        start_camera()
+    except Exception as e:
+        print(f"[vision] Camera start failed: {e}")
 
     # Pre-synthesize fixed phrases in the background so they play instantly.
     threading.Thread(

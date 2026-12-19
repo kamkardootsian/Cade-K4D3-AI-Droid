@@ -313,6 +313,26 @@ BARGE_INITIAL_ECHO_GAIN = 1.0   # conservative start; learned downward over time
 
 _echo_gain = BARGE_INITIAL_ECHO_GAIN   # persists across turns
 
+# After a false alarm, the trigger floor jumps just above that level, then
+# eases back down over the next replies that go by without one.
+BARGE_FLOOR_MAX = 0.45      # never require more than this (stay interruptible)
+BARGE_FLOOR_RELAX = 0.8     # multiply the extra floor by this per clean reply
+_false_alarm_floor = 0.0
+
+
+def note_false_alarm(level: float) -> None:
+    global _false_alarm_floor
+    _false_alarm_floor = min(BARGE_FLOOR_MAX, max(_false_alarm_floor, level * 1.2))
+    print(f"[barge-in] Raising interrupt threshold to {_false_alarm_floor:.3f} for now.")
+
+
+def relax_false_alarm_floor() -> None:
+    global _false_alarm_floor
+    if _false_alarm_floor > 0:
+        _false_alarm_floor *= BARGE_FLOOR_RELAX
+        if _false_alarm_floor < SILENCE_THRESHOLD:
+            _false_alarm_floor = 0.0
+
 
 class BargeInMonitor:
     """
@@ -335,6 +355,7 @@ class BargeInMonitor:
         self._stop = threading.Event()
         self.triggered = threading.Event()
         self.audio: np.ndarray | None = None
+        self.trigger_level = 0.0
         self._t = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -362,6 +383,7 @@ class BargeInMonitor:
         pre_roll = deque(maxlen=int(round(0.4 / BARGE_BLOCK_S)))
         need = max(1, int(round(BARGE_HOLD_S / BARGE_BLOCK_S)))
         recent = deque(maxlen=max(need, int(round(BARGE_WINDOW_S / BARGE_BLOCK_S))))
+        recent_levels = deque(maxlen=recent.maxlen)
         dbg_t, dbg_max, dbg_thr = time.time(), 0.0, 0.0
 
         try:
@@ -382,9 +404,11 @@ class BargeInMonitor:
                         continue
 
                     expected = _echo_gain * ref
-                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD)
+                    threshold = max(BARGE_MIN_RMS, BARGE_MARGIN * expected, SILENCE_THRESHOLD,
+                                    _false_alarm_floor)
                     loud = mic > threshold
                     recent.append(loud)
+                    recent_levels.append(mic)
 
                     if BARGE_DEBUG:
                         dbg_max, dbg_thr = max(dbg_max, mic), max(dbg_thr, threshold)
@@ -397,6 +421,8 @@ class BargeInMonitor:
                         if sum(recent) >= need:
                             print(f"[barge-in] Interrupted! mic={mic:.3f} echo~{expected:.3f} "
                                   f"(gain {_echo_gain:.2f})")
+                            self.trigger_level = max(
+                                (lvl for lvl in recent_levels), default=mic)
                             self.triggered.set()
                             if self._on_trigger:
                                 self._on_trigger()

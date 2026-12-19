@@ -1,9 +1,22 @@
 # vision_backend.py
+#
+# The webcam stays open the whole time Cade runs:
+#  - Opening/closing the camera disturbed the webcam's built-in mic (same USB
+#    device), which threw off echo cancellation and caused false interruptions.
+#  - The first frame after opening is usually dark/blurry (auto-exposure and
+#    focus haven't settled). Keeping the camera running means every snapshot
+#    is a fresh, settled frame.
+#
+# Every snapshot is saved to camera_snapshots/ (latest.jpg + the last few)
+# so you can check what Cade actually saw.
+
+import base64
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
 
 import cv2
-import base64
-import tempfile
-from pathlib import Path
 from openai import OpenAI
 
 client = OpenAI()  # uses OPENAI_API_KEY from env
@@ -11,34 +24,116 @@ client = OpenAI()  # uses OPENAI_API_KEY from env
 # Adjust if your webcam is not /dev/video0
 CAMERA_INDEX = 0
 
+# If snapshots come out upside down or sideways, set this to 90, 180 or 270.
+CAMERA_ROTATION = 0
+
+SNAPSHOT_DIR = Path(__file__).resolve().parent / "camera_snapshots"
+KEEP_SNAPSHOTS = 20
+
+_ROTATIONS = {
+    90: cv2.ROTATE_90_CLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+}
+
+
+class _Camera:
+    """Keeps the webcam open and its frames fresh in a background thread."""
+
+    def __init__(self, index: int):
+        self.index = index
+        self.cap = None
+        self.lock = threading.Lock()
+        self.thread = None
+        self.ready = threading.Event()
+
+    def start(self) -> None:
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def _open(self) -> bool:
+        cap = cv2.VideoCapture(self.index)
+        if not cap.isOpened():
+            return False
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        # Let auto-exposure / white balance / focus settle (~1 s)
+        for _ in range(30):
+            cap.grab()
+        with self.lock:
+            self.cap = cap
+        self.ready.set()
+        print("[vision] Camera open and settled.")
+        return True
+
+    def _run(self) -> None:
+        while True:
+            if self.cap is None and not self._open():
+                print(f"[vision] Cannot open camera {self.index}; retrying in 5 s.")
+                time.sleep(5)
+                continue
+            with self.lock:
+                ok = self.cap.grab()   # cheap: dequeues a frame without decoding
+            if not ok:
+                print("[vision] Camera read failed; reopening.")
+                with self.lock:
+                    self.cap.release()
+                    self.cap = None
+                self.ready.clear()
+                time.sleep(1)
+                continue
+            time.sleep(0.03)
+
+    def frame(self, timeout: float = 5.0):
+        self.start()
+        if not self.ready.wait(timeout):
+            raise RuntimeError(f"Camera {self.index} is not available")
+        with self.lock:
+            self.cap.grab()                  # make sure it's the newest frame
+            ok, frame = self.cap.retrieve()
+        if not ok or frame is None:
+            raise RuntimeError("Failed to grab frame from camera")
+        return frame
+
+
+_camera = _Camera(CAMERA_INDEX)
+
+
+def start_camera() -> None:
+    """Open the camera now (call at startup, before conversations begin)."""
+    _camera.start()
+
+
+def _save_snapshot(frame) -> Path:
+    SNAPSHOT_DIR.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = SNAPSHOT_DIR / f"{stamp}.jpg"
+    cv2.imwrite(str(path), frame)
+    cv2.imwrite(str(SNAPSHOT_DIR / "latest.jpg"), frame)
+    # Keep only the most recent snapshots
+    old = sorted(p for p in SNAPSHOT_DIR.glob("2*.jpg"))[:-KEEP_SNAPSHOTS]
+    for p in old:
+        p.unlink(missing_ok=True)
+    return path
+
 
 def capture_frame(device_index: int = CAMERA_INDEX) -> Path:
     """
-    Grab a single frame from the webcam and save it as a JPEG.
-    Returns the Path to the saved file.
+    Grab a fresh frame from the (already running) webcam, save it to
+    camera_snapshots/, and return its path.
     """
-    cap = cv2.VideoCapture(device_index)
-    if not cap.isOpened():
-        raise RuntimeError(f"Cannot open camera index {device_index}")
-
-    ret, frame = cap.read()
-    cap.release()
-
-    if not ret:
-        raise RuntimeError("Failed to grab frame from camera")
-
-    tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-    img_path = Path(tmp.name)
-    tmp.close()
-
-    cv2.imwrite(str(img_path), frame)
-    return img_path
+    frame = _camera.frame()
+    if CAMERA_ROTATION in _ROTATIONS:
+        frame = cv2.rotate(frame, _ROTATIONS[CAMERA_ROTATION])
+    path = _save_snapshot(frame)
+    print(f"[vision] Snapshot saved: {path} (also camera_snapshots/latest.jpg)")
+    return path
 
 
 def describe_scene(device_index: int = CAMERA_INDEX) -> str:
     """
     Capture a frame from the camera and ask a vision-capable model
-    to describe it in 12 sentences.
+    to describe it in 1-2 sentences.
     """
     img_path = capture_frame(device_index)
 
@@ -56,14 +151,17 @@ def describe_scene(device_index: int = CAMERA_INDEX) -> str:
                         "text": (
                             "You are the vision module for a small droid named Cade. "
                             "In 1-2 short sentences, describe what you see in this image. "
-                            "Focus on people, their rough position, and big obvious objects. "
+                            "Focus on people, their rough position, what they are holding, "
+                            "and big obvious objects. If something is too blurry or dark to "
+                            "identify, say so instead of guessing. "
                             "Do not mention that you are an AI or that you are describing an image."
                         ),
                     },
                     {
                         "type": "image_url",
                         "image_url": {
-                            "url": f"data:image/jpeg;base64,{b64}"
+                            "url": f"data:image/jpeg;base64,{b64}",
+                            "detail": "high",
                         },
                     },
                 ],
