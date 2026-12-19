@@ -39,12 +39,18 @@ fi
 rm -f "$CONF"
 restart_pipewire
 
-SINK=$(pactl list short sinks | awk 'tolower($2) ~ /wm8960/ {print $2; exit}')
+# The WM8960 shows up in PipeWire as e.g. "alsa_output.platform-soc_107c000000_sound..."
+WM8960_PATTERN="wm8960|platform-soc.*_sound"
+SINK=$(pactl list short sinks | awk -v pat="$WM8960_PATTERN" 'tolower($2) ~ pat && tolower($2) !~ /hdmi/ {print $2; exit}')
+if [ -z "$SINK" ]; then
+    # Fallback: the only non-HDMI hardware speaker
+    SINK=$(pactl list short sinks | awk '$2 ~ /^alsa_output/ && tolower($2) !~ /hdmi/ {print $2}' | head -n 1)
+fi
 MIC_CHOICE="${1:-hat}"
 if [ "$MIC_CHOICE" = "webcam" ]; then
     MIC_PATTERN="camera|usb"
 else
-    MIC_PATTERN="wm8960"
+    MIC_PATTERN="$WM8960_PATTERN"
 fi
 SOURCE=$(pactl list short sources | awk -v pat="$MIC_PATTERN" 'tolower($2) ~ pat && $2 !~ /monitor/ {print $2; exit}')
 
