@@ -14,7 +14,22 @@ CURRENT_STT_LANGUAGE = "en"
 SAMPLE_RATE = 16000
 CHANNELS = 1
 
-MODEL_NAME = "tiny"  # or "base.en" etc. if Pi 5 can handle it
+# Speech-to-text backend:
+#   "cloud" (default): OpenAI's transcription model. Much more accurate than
+#            the small Whisper that fits on the Pi, and usually faster too
+#            (~0.4-0.8 s for a short sentence). Needs internet + API key.
+#   "local": faster-whisper on the Pi only (offline, less accurate).
+# In cloud mode the local model is still loaded as a backup: if the request
+# fails or is slow (Wi-Fi drop), that turn is transcribed locally instead.
+STT_BACKEND = os.environ.get("CADE_STT", "cloud").strip().lower()
+CLOUD_STT_MODEL = os.environ.get("CADE_STT_MODEL", "gpt-transcribe")
+CLOUD_STT_TIMEOUT = float(os.environ.get("CADE_STT_TIMEOUT", "4"))
+CLOUD_RETRY_AFTER_S = 30.0  # after a failure, stay local this long
+
+# Words the cloud model should expect (helps with the robot's name).
+STT_KEYWORDS = ["Cade", "K4", "K4D3", "Hey Cade", "standby mode"]
+
+MODEL_NAME = os.environ.get("CADE_WHISPER_MODEL", "tiny")  # local model; "base" is more accurate but ~2x slower
 
 # Audio device: echo-cancelled PipeWire mic if set up, else raw WM8960 (index 0).
 # See audio_config.py / setup_echo_cancel.sh.
@@ -237,20 +252,111 @@ def set_stt_language(lang: str) -> None:
     print(f"[voice_recognizer] STT language set to: {CURRENT_STT_LANGUAGE}")
 
 def _transcribe_audio(audio: np.ndarray) -> str:
-    """Run faster-whisper on a numpy audio array."""
     return transcribe_scored(audio)[0]
 
 
 def transcribe_scored(audio: np.ndarray):
     """
-    Transcribe and also return Whisper's confidence:
+    Transcribe and also return a confidence score:
         (text, avg_logprob, max_no_speech_prob)
     avg_logprob near 0 = confident; below about -0.8 = probably noise/echo.
+    Uses the cloud model when available, otherwise local Whisper.
     """
     if audio is None or audio.size == 0:
         return "", -10.0, 1.0
+    if STT_BACKEND == "cloud" and time.time() >= _cloud_down_until:
+        result = _transcribe_cloud(audio)
+        if result is not None:
+            return result
+    return _transcribe_local(audio)
 
-    print("[whisper] Transcribing...")
+
+# ---------- cloud STT ----------
+
+_cloud_down_until = 0.0
+_stt_client = None
+
+
+def _get_stt_client():
+    """Share ai_backend's client so we reuse its (pre-warmed) connections."""
+    global _stt_client
+    if _stt_client is None:
+        try:
+            import ai_backend
+            base = ai_backend.client
+        except Exception:
+            from openai import OpenAI
+            base = OpenAI()
+        _stt_client = base.with_options(timeout=CLOUD_STT_TIMEOUT, max_retries=0)
+    return _stt_client
+
+
+def _to_wav_bytes(audio: np.ndarray, sr: int = SAMPLE_RATE) -> bytes:
+    import io
+    import wave
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def _stt_languages() -> list:
+    # In Japanese mode also allow English, so "speak English" is understood.
+    if CURRENT_STT_LANGUAGE == "en":
+        return ["en"]
+    return [CURRENT_STT_LANGUAGE, "en"]
+
+
+def _transcribe_cloud(audio: np.ndarray):
+    """Returns (text, avg_logprob, no_speech) or None if the cloud failed."""
+    global _cloud_down_until
+    import inspect
+    t0 = time.time()
+    try:
+        client = _get_stt_client()
+        create = client.audio.transcriptions.create
+        kwargs = dict(
+            model=CLOUD_STT_MODEL,
+            file=("speech.wav", _to_wav_bytes(audio), "audio/wav"),
+            response_format="json",
+        )
+        newer = {"include": ["logprobs"], "keywords": STT_KEYWORDS,
+                 "languages": _stt_languages()}
+        params = inspect.signature(create).parameters
+        # An older openai package doesn't know these fields: send them raw.
+        extra = {k: v for k, v in newer.items() if k not in params}
+        kwargs.update({k: v for k, v in newer.items() if k in params})
+        if extra:
+            kwargs["extra_body"] = extra
+        resp = create(**kwargs)
+    except Exception as e:
+        _cloud_down_until = time.time() + CLOUD_RETRY_AFTER_S
+        print(f"[stt] Cloud transcription failed after {time.time() - t0:.2f}s "
+              f"({type(e).__name__}: {e}); using local Whisper for "
+              f"{CLOUD_RETRY_AFTER_S:.0f}s.")
+        return None
+
+    text = (getattr(resp, "text", "") or "").strip()
+    lps = [lp.logprob for lp in (getattr(resp, "logprobs", None) or [])
+           if getattr(lp, "logprob", None) is not None]
+    if lps:
+        logprob = sum(lps) / len(lps)
+    else:
+        logprob = -0.3 if text else -10.0  # no scores returned: neutral
+    no_speech = 0.0 if text else 1.0
+    print(f"[stt] cloud ({CLOUD_STT_MODEL}) {time.time() - t0:.2f}s "
+          f"conf={logprob:.2f}: {text!r}")
+    return text, logprob, no_speech
+
+
+# ---------- local STT (faster-whisper) ----------
+
+def _transcribe_local(audio: np.ndarray):
+    print("[whisper] Transcribing locally...")
     t0 = time.time()
 
     segments, info = model.transcribe(

@@ -286,3 +286,22 @@ and see the comments at the top of the file for the install commands.
 - After `git pull`, run `systemctl --user restart cade.service`.
 - To run it by hand, first run `systemctl --user stop cade.service`. Killing
   the process alone doesn't work, because `Restart=always` brings it back.
+
+## Speech recognition (cloud, with offline backup)
+
+Cade now transcribes with OpenAI's `gpt-transcribe` model by default. It's far
+more accurate than the small Whisper model that fits on the Pi, and usually
+faster. It's told to expect "Cade", "K4" and "K4D3". In Japanese mode it
+accepts both Japanese and English, so "speak English" still works.
+
+- If a request fails or takes longer than 4 s, that turn falls back to local
+  Whisper. Cade stays local for 30 s before trying the cloud again, so a Wi-Fi
+  drop doesn't stall every turn.
+- Each turn logs `[stt] cloud (gpt-transcribe) 0.52s conf=-0.21: '...'`.
+- Settings (environment variables, e.g. in `.env`):
+  - `CADE_STT=local`: offline only.
+  - `CADE_STT_MODEL`: the cloud model to use.
+  - `CADE_STT_TIMEOUT`: seconds before falling back (default 4).
+  - `CADE_WHISPER_MODEL=base`: a more accurate but slower local model.
+- Cost: cloud transcription is billed per use on your OpenAI account (a few
+  cents per hour of speech; only Cade's short recordings are sent).
