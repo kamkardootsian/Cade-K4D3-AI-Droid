@@ -41,6 +41,15 @@ MIC_DEVICES = {
 }
 RAW_INPUT_DEVICE = MIC_DEVICES.get(MIC, MIC)
 
+# "Someone is talking" level for each mic (block RMS). Must sit clearly above
+# that mic's background noise and below your voice; audio_check.py suggests one.
+# Measured on the Pi: hat noise ~0.01 / voice ~0.08; webcam noise ~0.07 / voice ~0.22.
+SILENCE_THRESHOLDS = {
+    "hat": 0.05,
+    "webcam": 0.13,
+    "aec": 0.05,     # echo-cancelled mic (noise suppression lowers the floor); re-measure
+}
+
 
 def _pactl_list(kind: str) -> str:
     try:
@@ -81,6 +90,12 @@ else:
     print(f"[audio] Echo cancellation OFF (raw mic: {MIC}, channel: {MIC_CHANNEL})")
 
 _CHANNEL_INDEX = {"left": 0, "right": 1}.get(MIC_CHANNEL)
+
+if os.environ.get("CADE_SILENCE_THRESHOLD"):
+    SILENCE_THRESHOLD = float(os.environ["CADE_SILENCE_THRESHOLD"])
+else:
+    SILENCE_THRESHOLD = SILENCE_THRESHOLDS.get("aec" if AEC_ACTIVE else MIC, 0.05)
+print(f"[audio] Speech threshold: {SILENCE_THRESHOLD}")
 
 
 def to_mono(block):

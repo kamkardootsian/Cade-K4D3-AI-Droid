@@ -19,11 +19,12 @@ MODEL_NAME = "tiny"  # or "base.en" etc. if Pi 5 can handle it
 # Audio device: echo-cancelled PipeWire mic if set up, else raw WM8960 (index 0).
 # See audio_config.py / setup_echo_cancel.sh.
 from audio_config import INPUT_DEVICE, AEC_ACTIVE, to_mono
+from audio_config import SILENCE_THRESHOLD as AUDIO_SILENCE_THRESHOLD
 INPUT_DEVICE_INDEX = INPUT_DEVICE
 
 # VAD-ish settings
 BLOCK_DURATION = 0.1       # seconds per audio chunk (smaller = faster end-of-speech detection)
-SILENCE_THRESHOLD = 0.05   # RMS below this = "silence"
+SILENCE_THRESHOLD = AUDIO_SILENCE_THRESHOLD   # per mic, set in audio_config.py
 MIN_SPEECH_DURATION = 0.5  # must have at least this much voiced audio
 TRAILING_SILENCE = 0.5     # stop after this much silence *after* speech (lower = snappier, but may cut you off mid-pause)
 PRE_ROLL = 0.3             # seconds of audio kept from *before* speech starts, so the first syllable isn't clipped

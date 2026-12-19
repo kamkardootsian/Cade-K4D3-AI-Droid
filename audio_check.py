@@ -60,6 +60,19 @@ def candidates():
 
 # ---------- recording ----------
 
+@contextlib.contextmanager
+def _quiet_c_stderr():
+    """Hide PortAudio's C-level 'paInvalidSampleRate' noise while probing rates."""
+    fd = os.dup(2)
+    try:
+        with open(os.devnull, "w") as dn:
+            os.dup2(dn.fileno(), 2)
+            yield
+    finally:
+        os.dup2(fd, 2)
+        os.close(fd)
+
+
 class MicRecorder:
     """Records one device in a background thread; keeps per-block RMS per channel."""
 
@@ -74,7 +87,7 @@ class MicRecorder:
     def _open(self):
         for sr in (48000, 44100, 16000):
             try:
-                with open(os.devnull, "w") as dn, contextlib.redirect_stderr(dn):
+                with _quiet_c_stderr():
                     s = sd.InputStream(device=self.device, samplerate=sr, channels=self.nch,
                                        dtype="float32", blocksize=int(sr * BLOCK_S))
                 return s, sr
@@ -215,11 +228,16 @@ def main():
     elif best["ratio"] >= 1.0:
         print("BORDERLINE: interrupting may work if you speak up; echo cancellation will help.")
     else:
+        arg = " webcam" if "webcam" in best["label"] else ""
         print("Cade's echo is still louder than you on every mic. Echo cancellation is needed "
-              "for interrupting (./setup_echo_cancel.sh).")
+              f"for interrupting (./setup_echo_cancel.sh{arg}).")
     if best["voice"] > 0:
-        thr = max(best["noise"] * 3, best["voice"] * 0.4)
-        print(f"Suggested SILENCE_THRESHOLD for this mic (voice_recognizer.py): {thr:.3f}")
+        # well above the noise, well below the voice
+        thr = min(max(best["noise"] * 2, best["voice"] * 0.4), best["voice"] * 0.6)
+        print(f"Suggested speech threshold for this mic (SILENCE_THRESHOLDS in audio_config.py): {thr:.3f}")
+        if best["voice"] < best["noise"] * 2.5:
+            print("  ! Your voice is barely above this mic's background noise; "
+                  "speech detection will be unreliable.")
 
 
 if __name__ == "__main__":
