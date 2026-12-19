@@ -130,12 +130,18 @@ def capture_frame(device_index: int = CAMERA_INDEX) -> Path:
     return path
 
 
-def describe_scene(device_index: int = CAMERA_INDEX) -> str:
+def describe_scene(device_index: int = CAMERA_INDEX, on_capture=None) -> str:
     """
     Capture a frame from the camera and ask a vision-capable model
-    to describe it in 1-2 sentences.
+    to describe it in 1-2 sentences. `on_capture` (optional) is called the
+    moment the photo is taken, e.g. to flash the eye like a shutter.
     """
     img_path = capture_frame(device_index)
+    if on_capture:
+        try:
+            on_capture()
+        except Exception as e:
+            print(f"[vision] on_capture failed: {e}")
 
     with open(img_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")

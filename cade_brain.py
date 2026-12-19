@@ -613,6 +613,9 @@ class AsyncEye:
     def _run(self):
         while True:
             name, args, kwargs = self._q.get()
+            cancel = getattr(self._eye, "cancel", None)
+            if cancel is not None:
+                cancel.clear()
             try:
                 getattr(self._eye, name)(*args, **kwargs)
             except Exception as e:
@@ -632,6 +635,10 @@ class AsyncEye:
                     self._q.put_nowait(item)
                 except queue.Full:
                     pass
+            # Interrupt a long-running animation (e.g. look_around) right away
+            cancel = getattr(self._eye, "cancel", None)
+            if cancel is not None:
+                cancel.set()
         return call
 
 
@@ -802,10 +809,15 @@ def handle_action(action: str | None,
  
     # -------- SEE --------
     elif action_upper == "SEE":
+        # Eye glances around the room while Cade "looks"
+        if eye:
+            eye.look_around()
         # The camera + vision call takes a moment; say so instantly (cached).
         speak_cached("One moment, let me look.")
         try:
-            desc = describe_scene()
+            # Shutter flash on the eye at the moment the photo is taken,
+            # then it keeps looking around while the image is analysed
+            desc = describe_scene(on_capture=(eye.snapshot if eye else None))
             tool_result = f"The camera sees: {desc}"
         except Exception as e:
             tool_result = f"[SEE] Error using camera: {e}"
@@ -945,7 +957,7 @@ def handle_action(action: str | None,
         print("[handle_action] No followup_prompt set; nothing more to do.")
         return None
  
-    if eye:
+    if eye and action_upper != "SEE":   # after SEE, keep looking until Cade speaks
         eye.thinking()
     # Stream the follow-up straight into speech (returns text if interrupted)
     return stream_reply_and_speak(history, followup_prompt, eye, original_user_text=user_text)

@@ -4,7 +4,9 @@
 import time
 import math
 import os
+import random
 import sys
+import threading
 from PIL import Image, ImageDraw
 
 # Path to Waveshare LCD driver
@@ -42,14 +44,21 @@ class DroidEye:
         self.radius = min(self.width, self.height) // 3
 
         self.running = True
+        # Set by AsyncEye when a new state is requested, so long animations
+        # (like look_around) stop immediately instead of finishing first.
+        self.cancel = threading.Event()
+        self._pos = (0.0, 0.0)      # current orb offset, for smooth moves
+        self._scale = 1.0
         
     # -------------------------------------------------------------
     # DRAW THE EYE
     # -------------------------------------------------------------
-    def _draw_eye(self, x_offset=0, y_offset=0, brightness=255):
-        """Draw a single fuzzy glowing orb that can move around."""
+    def _draw_eye(self, x_offset=0, y_offset=0, brightness=255, scale=1.0):
+        """Draw a single fuzzy glowing orb that can move around (and shrink to 'focus')."""
 
         brightness = max(0, min(255, int(brightness)))
+        self._pos = (x_offset, y_offset)
+        self._scale = scale
 
         # Base image
         img = Image.new("RGB", (self.width, self.height), (0, 0, 0))
@@ -61,7 +70,7 @@ class DroidEye:
         oy = self.cy + max(-max_off, min(max_off, y_offset))
 
         # Orb radius
-        r = self.radius
+        r = max(4, int(self.radius * scale))
 
         # We’ll draw a fuzzy glow manually with concentric alpha layers
         layers = 8
@@ -116,6 +125,68 @@ class DroidEye:
     def standby(self):
         """Dimmer glow when going back to sleep / standby."""
         self._draw_eye(brightness=30)
+
+    # -------------------------------------------------------------
+    # LOOKING AROUND (used while Cade is "seeing" with the camera)
+    # -------------------------------------------------------------
+    def _glide(self, tx, ty, duration=0.3, brightness=210, scale=1.0, fps=20):
+        """Smoothly move the orb to (tx, ty). Returns False if cancelled."""
+        sx, sy = self._pos
+        s0 = self._scale
+        steps = max(1, int(duration * fps))
+        for i in range(1, steps + 1):
+            if self.cancel.is_set():
+                return False
+            t = i / steps
+            e = t * t * (3 - 2 * t)          # smoothstep easing
+            self._draw_eye(
+                x_offset=sx + (tx - sx) * e,
+                y_offset=sy + (ty - sy) * e,
+                brightness=brightness,
+                scale=s0 + (scale - s0) * e,
+            )
+            if self.cancel.wait(1.0 / fps):
+                return False
+        return True
+
+    def look_around(self, max_seconds: float = 15.0):
+        """
+        Glance around the room: quick eased moves to random spots, short
+        pauses as if studying each one, sometimes 'focusing' (shrinking a
+        little). Runs until another eye state is requested, or max_seconds.
+        """
+        rx = self.radius * 0.7    # how far it may look sideways
+        ry = self.radius * 0.45   # and up/down
+        end = time.time() + max_seconds
+        last = None
+        while time.time() < end and not self.cancel.is_set():
+            # pick a new spot that isn't right next to the last one
+            for _ in range(5):
+                tx, ty = random.uniform(-rx, rx), random.uniform(-ry, ry)
+                if last is None or abs(tx - last[0]) + abs(ty - last[1]) > self.radius * 0.5:
+                    break
+            last = (tx, ty)
+            focus = random.random() < 0.35
+            if not self._glide(tx, ty, duration=random.uniform(0.18, 0.35),
+                               brightness=225 if focus else 205,
+                               scale=0.85 if focus else 1.0):
+                return
+            if self.cancel.wait(random.uniform(0.25, 0.7)):
+                return
+        if not self.cancel.is_set():
+            self._glide(0, 0, duration=0.25)
+
+    def snapshot(self, then_look: bool = True):
+        """
+        'Camera shutter': dart to the center, shrink and flash bright, then
+        (by default) carry on looking around while the image is analysed.
+        """
+        self._glide(0, 0, duration=0.12, brightness=220, scale=0.9)
+        for b, sc in ((255, 0.75), (255, 0.7), (180, 0.9), (220, 1.0)):
+            self._draw_eye(brightness=b, scale=sc)
+            time.sleep(0.04)
+        if then_look:
+            self.look_around()
 
 
     # -------------------------------------------------------------
