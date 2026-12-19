@@ -1,0 +1,32 @@
+# Cade / K4 as a systemd *user* service.
+#
+# Install (on the Pi, as your normal user - no sudo):
+#   cp systemd/cade.service ~/.config/systemd/user/cade.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cade.service
+#   sudo loginctl enable-linger $USER      # start at boot without logging in
+#
+# Day to day:
+#   systemctl --user restart cade.service  # pick up new code after git pull
+#   systemctl --user stop cade.service     # before running ./start_cade.sh by hand
+#   journalctl --user -u cade.service -f   # watch its output live
+
+[Unit]
+Description=Cade (K4) droid brain
+# Start after the audio stack, so echo cancellation is available.
+# (network.target isn't visible to user services; start_cade.sh waits for
+# the network itself.)
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
+After=pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/seanakutagawa/Droid
+# The "-" means: fine if the file doesn't exist. Put OPENAI_API_KEY=... in it.
+EnvironmentFile=-/home/seanakutagawa/Droid/.env
+ExecStart=/home/seanakutagawa/Droid/start_cade.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -62,13 +62,35 @@ def _pactl_list(kind: str) -> str:
         return ""
 
 
+# Written by setup_echo_cancel.sh. If it exists, echo cancellation is
+# *supposed* to be there, so at boot we wait for PipeWire to finish loading
+# it instead of silently running the whole session without it.
+AEC_CONF_FILE = os.path.expanduser(
+    "~/.config/pipewire/pipewire.conf.d/60-cade-echo-cancel.conf")
+AEC_WAIT_S = float(os.environ.get("CADE_AEC_WAIT", "20"))
+
+
+def _aec_present() -> bool:
+    if not shutil.which("pactl"):
+        return False
+    return AEC_SOURCE in _pactl_list("sources") and AEC_SINK in _pactl_list("sinks")
+
+
 def _detect_aec() -> bool:
     if AEC_MODE == "off":
         return False
-    if not shutil.which("pactl"):
-        ok = False
-    else:
-        ok = AEC_SOURCE in _pactl_list("sources") and AEC_SINK in _pactl_list("sinks")
+    ok = _aec_present()
+    expected = AEC_MODE == "on" or os.path.exists(AEC_CONF_FILE)
+    if not ok and expected and shutil.which("pactl") and AEC_WAIT_S > 0:
+        import time
+        print(f"[audio] Waiting up to {AEC_WAIT_S:.0f}s for echo cancellation "
+              "to come up (PipeWire may still be starting)...", flush=True)
+        deadline = time.monotonic() + AEC_WAIT_S
+        while not ok and time.monotonic() < deadline:
+            time.sleep(1.0)
+            ok = _aec_present()
+        print("[audio] Echo cancellation " + ("ready." if ok else
+              "never appeared; continuing without it."), flush=True)
     if not ok and AEC_MODE == "on":
         print("[audio] WARNING: CADE_AEC=on but echo cancellation isn't available. "
               "Run ./setup_echo_cancel.sh first. Falling back to the raw device.")

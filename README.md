@@ -273,3 +273,16 @@ The raw mic hears Cade's speaker ~10× louder than your voice, so barge-in is of
 3. Start Cade: `audio_config.py` detects the echo-cancel devices automatically, records/plays through them, and enables barge-in.
 
 `CADE_AEC=off` forces the old raw-mic behaviour; `./setup_echo_cancel.sh --remove` undoes the setup. Speaker volume is `SPEAKER_VOLUME` in start_cade.sh.
+
+## Running at boot (systemd user service)
+
+`systemd/cade.service` is a ready-made unit. Copy it to `~/.config/systemd/user/`
+and see the comments at the top of the file for the install commands.
+
+- Put your key in `.env` next to `start_cade.sh` (`OPENAI_API_KEY=sk-...`).
+  It's git-ignored. Services don't read `~/.bashrc`.
+- `start_cade.sh` waits for the network, and Cade waits up to 20 s for the
+  echo-cancel devices if `setup_echo_cancel.sh` was run.
+- After `git pull`, run `systemctl --user restart cade.service`.
+- To run it by hand, first run `systemctl --user stop cade.service`. Killing
+  the process alone doesn't work, because `Restart=always` brings it back.

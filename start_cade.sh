@@ -14,8 +14,30 @@ amixer -c 0 cset name='Speaker DC Volume' 100% >/dev/null 2>&1 || true
 # when started from cron/boot rather than a terminal.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
-# Activate venv and run Cade
 cd /home/seanakutagawa/Droid
+
+# Optional: put OPENAI_API_KEY=sk-... in a .env file next to this script
+# (it's in .gitignore, so it never gets pushed). systemd services don't read
+# ~/.bashrc, so this is the reliable place for the key.
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+if [ -z "$OPENAI_API_KEY" ]; then
+    echo "[start] WARNING: OPENAI_API_KEY is not set - Cade won't be able to think or talk."
+fi
+
+# At boot Wi-Fi can take a while. Wait (up to 60s) until OpenAI's hostname
+# resolves, instead of crashing/looping on the first request.
+for i in $(seq 1 60); do
+    if getent hosts api.openai.com >/dev/null 2>&1; then
+        break
+    fi
+    [ "$i" = 1 ] && echo "[start] Waiting for the network..."
+    sleep 1
+done
+
+# Activate venv and run Cade
 source venv/bin/activate
 exec python -u cade_brain.py
-exec python -u cade_console.py
