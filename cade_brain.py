@@ -132,6 +132,17 @@ def normalize(text: str) -> str:
     return text
  
  
+_IP_RE = re.compile(r"\b(ip|i p)( address)?\b")
+
+
+def is_ip_question(text: str) -> bool:
+    """'what's your IP', 'your internal I.P.', 'IP address', 'local IP'..."""
+    norm = normalize(text)
+    if not _IP_RE.search(norm):
+        return False
+    return bool(re.search(r"\b(your|internal|local|address|what s|whats|what is|check)\b", norm))
+
+
 def has_wake_word(text: str) -> bool:
     norm = normalize(text)
     if not norm:
@@ -1096,7 +1107,7 @@ def cade_loop() -> None:
  
             print(f"[ACTIVE] Heard: {user_utterance!r}")
  
-            if "your internal ip" in user_utterance.lower() or "your local ip" in user_utterance.lower():
+            if is_ip_question(user_utterance):
                 ip = get_internal_ip()
                 reply = f"My internal IP address is {ip}."
                 speak(reply)
