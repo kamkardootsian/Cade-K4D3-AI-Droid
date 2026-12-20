@@ -161,6 +161,12 @@ def _finish_audio(chunks, device_sr) -> np.ndarray:
     return _resample_to_16k(audio, device_sr, SAMPLE_RATE)
 
 
+# Voice detection with hysteresis: you have to be above SILENCE_THRESHOLD to
+# *start* a recording, but once you're talking, anything above this fraction
+# of it still counts as talking. Word endings and softer words ("...say?")
+# are quieter than the start of a sentence and were being taken as silence.
+CONTINUE_RATIO = float(os.environ.get("CADE_CONTINUE_RATIO", "0.5"))
+
 # After a pause we start transcribing right away, but keep listening until
 # there has been this much silence in total. If you carry on talking ("Take a
 # look at me... and tell me what I'm holding") recording simply continues and
@@ -245,7 +251,7 @@ def _record_until_silence(transcribe_fn=None):
 
                 chunks.append(mono)
                 now = time.time()
-                if level > SILENCE_THRESHOLD:
+                if level > SILENCE_THRESHOLD * CONTINUE_RATIO:
                     if job is not None:
                         print("[record] You kept talking; still recording...")
                         job = None          # discard the partial transcript
@@ -351,32 +357,73 @@ def _stt_languages() -> list:
     return [CURRENT_STT_LANGUAGE, "en"]
 
 
+# The cloud usually answers in ~0.5 s but occasionally stalls for 5+ s. If
+# no answer by HEDGE_AFTER_S, send the same audio again and take whichever
+# reply comes first (a "hedged" request). Past CLOUD_STT_TIMEOUT in total,
+# give up and transcribe locally.
+HEDGE_AFTER_S = float(os.environ.get("CADE_STT_HEDGE", "1.5"))
+_stt_pool = None
+
+
+def _cloud_request(wav: bytes):
+    import inspect
+    client = _get_stt_client()
+    create = client.audio.transcriptions.create
+    kwargs = dict(
+        model=CLOUD_STT_MODEL,
+        file=("speech.wav", wav, "audio/wav"),
+        response_format="json",
+    )
+    newer = {"include": ["logprobs"], "keywords": STT_KEYWORDS,
+             "languages": _stt_languages()}
+    params = inspect.signature(create).parameters
+    # An older openai package doesn't know these fields: send them raw.
+    extra = {k: v for k, v in newer.items() if k not in params}
+    kwargs.update({k: v for k, v in newer.items() if k in params})
+    if extra:
+        kwargs["extra_body"] = extra
+    return create(**kwargs)
+
+
 def _transcribe_cloud(audio: np.ndarray):
     """Returns (text, avg_logprob, no_speech) or None if the cloud failed."""
-    global _cloud_down_until
-    import inspect
+    global _cloud_down_until, _stt_pool
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    if _stt_pool is None:
+        _stt_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="stt")
     t0 = time.time()
-    try:
-        client = _get_stt_client()
-        create = client.audio.transcriptions.create
-        kwargs = dict(
-            model=CLOUD_STT_MODEL,
-            file=("speech.wav", _to_wav_bytes(audio), "audio/wav"),
-            response_format="json",
-        )
-        newer = {"include": ["logprobs"], "keywords": STT_KEYWORDS,
-                 "languages": _stt_languages()}
-        params = inspect.signature(create).parameters
-        # An older openai package doesn't know these fields: send them raw.
-        extra = {k: v for k, v in newer.items() if k not in params}
-        kwargs.update({k: v for k, v in newer.items() if k in params})
-        if extra:
-            kwargs["extra_body"] = extra
-        resp = create(**kwargs)
-    except Exception as e:
+    wav = _to_wav_bytes(audio)
+    futures = [_stt_pool.submit(_cloud_request, wav)]
+    deadline = t0 + CLOUD_STT_TIMEOUT
+    hedged = False
+    resp, err = None, None
+    while time.time() < deadline:
+        limit = deadline if hedged else min(deadline, t0 + HEDGE_AFTER_S)
+        done, _ = wait(futures, timeout=max(0.0, limit - time.time()),
+                       return_when=FIRST_COMPLETED)
+        for f in done:
+            futures.remove(f)
+            try:
+                resp = f.result()
+                break
+            except Exception as e:
+                err = e
+        if resp is not None:
+            break
+        if not hedged and (not futures or time.time() >= t0 + HEDGE_AFTER_S):
+            hedged = True    # first attempt is slow (or failed): send another
+            why = "failed" if not futures else f"slow (>{HEDGE_AFTER_S:.1f}s)"
+            print(f"[stt] Cloud {why}; sending a second request.")
+            futures.append(_stt_pool.submit(_cloud_request, wav))
+        elif hedged and not futures:
+            break            # both attempts failed
+    if resp is None and err is None:
+        err = TimeoutError(f"no reply in {CLOUD_STT_TIMEOUT:.0f}s")
+
+    if resp is None:
         _cloud_down_until = time.time() + CLOUD_RETRY_AFTER_S
         print(f"[stt] Cloud transcription failed after {time.time() - t0:.2f}s "
-              f"({type(e).__name__}: {e}); using local Whisper for "
+              f"({type(err).__name__}: {err}); using local Whisper for "
               f"{CLOUD_RETRY_AFTER_S:.0f}s.")
         return None
 
