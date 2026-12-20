@@ -353,6 +353,31 @@ def _transcribe_cloud(audio: np.ndarray):
     return text, logprob, no_speech
 
 
+def transcribe_for_verification(audio: np.ndarray):
+    """
+    For checking a barge-in: (text, confidence, no_speech, local_text).
+
+    The cloud model is so good it turns faint echo of Cade's own voice into
+    clean, confident words, so its confidence can't tell echo from you.
+    Local Whisper's confidence can (echo scores low), so we run both at once:
+    local for the yes/no decision, cloud for the words.
+    """
+    if audio is None or audio.size == 0:
+        return "", -10.0, 1.0, ""
+    if STT_BACKEND != "cloud" or time.time() < _cloud_down_until:
+        text, lp, ns = _transcribe_local(audio)
+        return text, lp, ns, text
+    res = {}
+    th = threading.Thread(target=lambda: res.__setitem__("local", _transcribe_local(audio)),
+                          daemon=True)
+    th.start()
+    cloud = _transcribe_cloud(audio)
+    th.join()
+    local_text, lp, ns = res.get("local", ("", -10.0, 1.0))
+    text = cloud[0] if cloud is not None else local_text
+    return text, lp, ns, local_text
+
+
 # ---------- local STT (faster-whisper) ----------
 
 def _transcribe_local(audio: np.ndarray):

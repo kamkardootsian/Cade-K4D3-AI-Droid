@@ -112,6 +112,94 @@ else:
     APLAY_DEVICE_ARGS = []
     print(f"[audio] Echo cancellation OFF (raw mic: {MIC}, channel: {MIC_CHANNEL})")
 
+# ---------- make sure the canceller is wired to the right devices ----------
+#
+# At boot PipeWire can load the echo canceller before the USB webcam exists.
+# Its input then falls back to some other mic (e.g. the clipping hat mic) and
+# cancellation barely works for the whole session. Check what it's actually
+# connected to and move it to the devices setup_echo_cancel.sh chose.
+
+def _aec_targets() -> tuple:
+    try:
+        conf = open(AEC_CONF_FILE).read()
+    except OSError:
+        return None, None
+    import re
+    def target(props):
+        m = re.search(props + r'\s*=\s*\{[^}]*target\.object\s*=\s*"([^"]+)"', conf)
+        return m.group(1) if m else None
+    return target("capture.props"), target("playback.props")
+
+
+def _stream_device(kind: str, node_name: str):
+    """(stream index, connected device index) for the stream with this node.name."""
+    try:
+        out = subprocess.run(["pactl", "list", kind], capture_output=True,
+                             text=True, timeout=3).stdout
+    except Exception:
+        return None, None
+    key = "Source:" if kind == "source-outputs" else "Sink:"
+    for block in out.split("\n\n"):
+        if f'node.name = "{node_name}"' not in block:
+            continue
+        idx = dev = None
+        for line in block.splitlines():
+            line = line.strip()
+            if line.startswith(("Source Output #", "Sink Input #")):
+                idx = line.split("#", 1)[1].strip()
+            elif line.startswith(key):
+                dev = line.split(":", 1)[1].strip()
+        return idx, dev
+    return None, None
+
+
+def _device_names(kind: str) -> dict:
+    """index -> name, from `pactl list short sources|sinks`."""
+    names = {}
+    for line in _pactl_list(kind).splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            names[parts[0]] = parts[1]
+    return names
+
+
+def ensure_aec_links(wait_s: float = 10.0) -> None:
+    import time
+    want = dict(zip(("capture", "playback"), _aec_targets()))
+    jobs = [("capture", "source-outputs", "sources", "cade-aec-capture", "move-source-output", "mic"),
+            ("playback", "sink-inputs", "sinks", "cade-aec-playback", "move-sink-input", "speaker")]
+    for key, kind, devkind, node, move_cmd, label in jobs:
+        target = want.get(key)
+        if not target:
+            continue
+        deadline = time.monotonic() + wait_s
+        names = _device_names(devkind)
+        while target not in names.values() and time.monotonic() < deadline:
+            time.sleep(1.0)  # e.g. USB webcam still being detected
+            names = _device_names(devkind)
+        if target not in names.values():
+            print(f"[audio] WARNING: echo-cancel {label} '{target}' not found; "
+                  "is it plugged in?", flush=True)
+            continue
+        idx, dev = _stream_device(kind, node)
+        current = names.get(dev or "", dev)
+        if idx is None:
+            continue
+        if current == target:
+            print(f"[audio] Echo-cancel {label}: {target} (ok)", flush=True)
+            continue
+        print(f"[audio] Echo-cancel {label} was on '{current}', moving it to "
+              f"'{target}'.", flush=True)
+        try:
+            subprocess.run(["pactl", move_cmd, idx, target], timeout=3,
+                           capture_output=True)
+        except Exception as e:
+            print(f"[audio] Couldn't move it: {e}", flush=True)
+
+
+if AEC_ACTIVE and os.environ.get("CADE_AEC_FIX_LINKS", "1") != "0":
+    ensure_aec_links()
+
 # With echo cancellation, play through the echo-cancel speaker *explicitly*
 # (pacat/paplay name the device), so the canceller always gets the reference
 # audio it subtracts. Relying on PULSE_SINK alone isn't guaranteed.

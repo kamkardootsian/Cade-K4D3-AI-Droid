@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import difflib
 from typing import List, Dict
 from datetime import datetime
 import subprocess
@@ -22,7 +23,8 @@ import queue
 from vision_backend import describe_scene, start_camera
 import voice_recognizer
 from voice_recognizer import (listen_and_transcribe_auto, set_stt_language, BargeInMonitor,
-                              transcribe_scored, note_false_alarm, relax_false_alarm_floor)
+                              transcribe_scored, transcribe_for_verification,
+                              note_false_alarm, relax_false_alarm_floor)
 from ai_backend import (
     new_history,
     generate_response,
@@ -347,6 +349,36 @@ WHISPER_HALLUCINATIONS = [      # things Whisper invents from noise
 ]
 
 
+def _word_in(w: str, ref: set) -> bool:
+    """Exact word, or a near-miss Whisper makes of echo ("years"/"ears", "reprocess"/"process")."""
+    if w in ref:
+        return True
+    for r in ref:
+        short, long_ = (w, r) if len(w) <= len(r) else (r, w)
+        if len(short) >= 4 and short in long_:
+            return True
+        if len(short) == 3 and long_.startswith(short):
+            return True
+        if len(short) >= 4 and difflib.SequenceMatcher(None, w, r).ratio() >= 0.8:
+            return True
+    return False
+
+
+def _letters_match(said: str, cade_text: str) -> float:
+    """Best similarity of the said letters to any same-length stretch of Cade's
+    letters ("yearsareall" ~ "earsarealwa" from "my ears are always")."""
+    a = re.sub(r"[^a-z0-9]", "", said.lower())
+    b = re.sub(r"[^a-z0-9]", "", cade_text.lower())
+    if len(a) < 6 or len(b) < len(a):
+        return 0.0
+    best = 0.0
+    for i in range(0, len(b) - len(a) + 1):
+        best = max(best, difflib.SequenceMatcher(None, a, b[i:i + len(a)]).ratio())
+        if best >= 0.95:
+            break
+    return best
+
+
 def _looks_like_echo(said: str, cade_text: str) -> bool:
     """True if the 'interruption' is just Cade's own words coming back."""
     fillers = " ".join(ALL_FILLERS)
@@ -356,17 +388,23 @@ def _looks_like_echo(said: str, cade_text: str) -> bool:
     words = normalize(said).split()
     if not words:
         return True
+    if len(words) > 6:
+        return False
+    # Ignore 1-2 letter words ("it", "a") unless that's all there is
+    counted = [w for w in words if len(w) > 2] or words
     ref = set(normalize(cade_text + " " + fillers).split())
-    overlap = sum(w in ref for w in words) / len(words)
-    return len(words) <= 6 and overlap >= 0.75
+    overlap = sum(_word_in(w, ref) for w in counted) / len(counted)
+    return overlap >= 0.75 or _letters_match(said, cade_text) >= 0.8
 
 
 def verify_interruption(audio, cade_text: str):
     """Return (is_real, transcript) for audio captured during a barge-in."""
     if audio is None or not getattr(audio, "size", 0):
         return False, ""
-    text, logprob, no_speech = transcribe_scored(audio)
-    n = normalize(text)
+    text, logprob, no_speech, local_text = transcribe_for_verification(audio)
+    if local_text != text:
+        print(f"[barge-in] local Whisper heard {local_text!r} (conf {logprob:.2f})")
+    n = normalize(text + " " + local_text)
     if not text.strip():
         reason = "no words"
     elif any(h in n for h in WHISPER_HALLUCINATIONS):
@@ -375,7 +413,7 @@ def verify_interruption(audio, cade_text: str):
         return True, text
     elif logprob < BARGE_MIN_LOGPROB:
         reason = f"low confidence ({logprob:.2f})"
-    elif _looks_like_echo(text, cade_text):
+    elif _looks_like_echo(text, cade_text) or (local_text.strip() and _looks_like_echo(local_text, cade_text)):
         reason = "matches Cade's own words"
     else:
         return True, text
@@ -392,6 +430,8 @@ def report_latency(t0: float, st: dict) -> None:
     if not (first_speech and end and stop and stt and st["first_token_at"]):
         return
     if t0 - stt > 5:   # stale timestamps (e.g. an action follow-up)
+        return
+    if end > first_speech:   # timestamps belong to a later interruption
         return
     print(f"[latency] you stopped -> Cade talking: {first_speech - end:.2f}s  "
           f"(end-of-speech wait {stop - end:.2f} | whisper {stt - stop:.2f} | "
