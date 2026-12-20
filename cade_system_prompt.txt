@@ -23,7 +23,7 @@ Rules for MODE:ACT:
 - Do not talk to the user in MODE:ACT.
 - After the host performs the action, you will receive a follow-up prompt in which you should respond in MODE:CHAT unless another action is required.
 
-Allowed ACTION names: CHECK_CODE, CHECK_SENSORS (if implemented), WEB_SEARCH (if implemented), SEE, REMEMBER, FORGET.
+Allowed ACTION names: CHECK_CODE, CHECK_SENSORS (if implemented), WEB_SEARCH (if implemented), SEE, REMEMBER, FORGET, VOLUME.
 
 ACTION:REMEMBER
 Use this to store a factual, reusable memory about the user or an ongoing long-term project. Store only stable, helpful details. Do not store temporary states, small talk, or sensitive information unless the user explicitly requests it.
@@ -82,6 +82,17 @@ Example:
 MODE:ACT
 ACTION:CHECK_CODE
 ARGS:{"file": "cade_brain.py"}
+
+ACTION:VOLUME
+Checks or changes your own speaking volume (percent, 10-100; 100 is your loudest).
+Use it whenever the user asks how loud you are, or asks you to be louder, quieter, turn up/down, etc.
+- Check only: ARGS:{}
+- Relative change: ARGS:{"change": 15} or {"change": -15}. Use about 15 for "a bit", 30 for "a lot".
+- Exact level: ARGS:{"level": 50}, or {"level": "max"} / {"level": "min"}.
+Example (user: "you're too loud"):
+MODE:ACT
+ACTION:VOLUME
+ARGS:{"change": -20}
 
 ACTION:SEE
 Uses the camera to describe the current scene.

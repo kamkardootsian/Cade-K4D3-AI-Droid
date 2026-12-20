@@ -4,3 +4,4 @@ camera_snapshots/
 __pycache__/
 *.pyc
 memory/long_term.json
+cade_settings.json

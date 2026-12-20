@@ -31,7 +31,8 @@ from ai_backend import (
     MEMORY_PATH,
     compress_memory,
 )
-from tts_backend import speak, speak_cached, prewarm_cache, cached_pcm, SpeechStream
+from tts_backend import (speak, speak_cached, prewarm_cache, cached_pcm, SpeechStream,
+                         get_volume, set_volume, VOLUME_MIN, VOLUME_MAX)
 from eye_engine import DroidEye   # ?? add this
  
  
@@ -771,6 +772,37 @@ def parse_model_reply(content: str):
     return "CHAT", None, None, content
 
  
+def _num(x):
+    """'+20', '20%', -15, 'max' -> number (or None)."""
+    if isinstance(x, (int, float)):
+        return float(x)
+    if isinstance(x, str):
+        t = x.strip().lower().rstrip("%")
+        if t in ("max", "maximum", "full", "loudest"):
+            return float(VOLUME_MAX)
+        if t in ("min", "minimum", "quietest", "lowest"):
+            return float(VOLUME_MIN)
+        try:
+            return float(t)
+        except ValueError:
+            return None
+    return None
+
+
+def apply_volume_action(args: Dict) -> str:
+    """ARGS: {} = check, {"level": 0-100} = set, {"change": +/-N} = adjust."""
+    old = get_volume()
+    level, change = _num(args.get("level")), _num(args.get("change"))
+    if level is None and change is None:
+        return f"Your volume is {old}% (range {VOLUME_MIN}-{VOLUME_MAX}%)."
+    new = set_volume(level if level is not None else old + change)
+    if new == old:
+        edge = ("already at maximum" if new >= VOLUME_MAX else
+                "already at the minimum allowed" if new <= VOLUME_MIN else "unchanged")
+        return f"Volume is {edge}: {new}%."
+    return f"Volume changed from {old}% to {new}%."
+
+
 def handle_action(action: str | None,
                   args: Dict | None,
                   history,
@@ -784,6 +816,7 @@ def handle_action(action: str | None,
     - SEE: use the vision backend to describe the scene
     - REMEMBER: store a factual memory in memory/long_term.json
     - FORGET: delete a factual memory from memory/long_term.json
+    - VOLUME: check or change Cade's speaking volume
     """
     if not action:
         print("[handle_action] No ACTION provided, ignoring.")
@@ -840,6 +873,17 @@ def handle_action(action: str | None,
             "Now respond to the user in CHAT mode, briefly."
         )
  
+    # -------- VOLUME --------
+    elif action_upper == "VOLUME":
+        tool_result = apply_volume_action(args)
+        followup_prompt = (
+            "You previously requested ACTION:VOLUME.\n"
+            f"Result: {tool_result}\n\n"
+            f"The user originally said: {user_text}\n\n"
+            "Now respond to the user in CHAT mode in one short sentence "
+            "(you are already speaking at the new volume)."
+        )
+
     # -------- REMEMBER --------
     elif action_upper == "REMEMBER":
         fact_text = args.get("text")

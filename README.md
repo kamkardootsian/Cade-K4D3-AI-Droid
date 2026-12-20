@@ -305,3 +305,17 @@ accepts both Japanese and English, so "speak English" still works.
   - `CADE_WHISPER_MODEL=base`: a more accurate but slower local model.
 - Cost: cloud transcription is billed per use on your OpenAI account (a few
   cents per hour of speech; only Cade's short recordings are sent).
+
+## Volume control
+
+Ask Cade "how loud are you?", "turn it down a bit", "louder", "set your volume
+to 60" and so on. The model uses `ACTION:VOLUME`:
+
+- `{}` checks the level.
+- `{"change": -15}` adjusts it.
+- `{"level": 50}` or `{"level": "max"}` sets it.
+
+The level (10-100%) scales Cade's own audio before it reaches the speaker, so
+100% is the hardware level set in `start_cade.sh` and Cade can't go louder
+than that. It's saved in `cade_settings.json` (git-ignored) and survives
+restarts. The startup chime isn't affected.

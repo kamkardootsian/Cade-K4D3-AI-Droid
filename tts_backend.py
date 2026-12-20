@@ -146,6 +146,70 @@ def _synth_stream(text: str) -> tuple[Iterator[bytes], int]:
     return iter(()), PCM_RATE
 
 
+# ---------- VOLUME ----------
+#
+# Cade's own volume, 0-100, applied to every sample sent to the speaker
+# (speech, fillers, cached phrases). 100 = the hardware level set in
+# start_cade.sh, so it can only go *down* from there. Saved to
+# cade_settings.json so it survives restarts. Barge-in stays correct
+# because its echo estimate uses the scaled level.
+
+SETTINGS_FILE = Path(__file__).resolve().parent / "cade_settings.json"
+VOLUME_MIN = 10       # never fully mute: you still need to hear "louder?"
+VOLUME_MAX = 100
+_volume_lock = threading.Lock()
+
+
+def _load_volume() -> int:
+    try:
+        import json
+        v = int(json.loads(SETTINGS_FILE.read_text()).get("volume", VOLUME_MAX))
+        return max(VOLUME_MIN, min(VOLUME_MAX, v))
+    except Exception:
+        return VOLUME_MAX
+
+
+_volume = _load_volume()
+
+
+def get_volume() -> int:
+    return _volume
+
+
+def set_volume(percent) -> int:
+    """Clamp, apply immediately (even mid-sentence) and save. Returns the new level."""
+    global _volume
+    import json
+    v = max(VOLUME_MIN, min(VOLUME_MAX, int(round(float(percent)))))
+    with _volume_lock:
+        _volume = v
+        try:
+            data = json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}
+        except Exception:
+            data = {}
+        data["volume"] = v
+        try:
+            SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+        except Exception as e:
+            print(f"[volume] Couldn't save setting: {e}")
+    print(f"[volume] Set to {v}%")
+    return v
+
+
+def volume_gain() -> float:
+    # Loudness isn't linear: squaring makes 50% sound about "half as loud"
+    # (-12 dB) rather than barely quieter.
+    return (_volume / 100.0) ** 2
+
+
+def _apply_volume(data: bytes) -> bytes:
+    g = volume_gain()
+    if g >= 0.999 or not data:
+        return data
+    a = np.frombuffer(data, dtype="<i2").astype(np.float32) * g
+    return a.astype("<i2").tobytes()
+
+
 # ---------- PLAYER ----------
 
 class _Player:
@@ -154,14 +218,21 @@ class _Player:
     def __init__(self, rate: int = PCM_RATE):
         cmd = raw_player_cmd(rate, aplay_extra=["--buffer-time=100000"])
         self.rate = rate
+        self._odd = b""   # half a sample left over from the previous chunk
         # bufsize=0: unbuffered, so nothing is left to flush into a dead pipe
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
         )
 
     def write(self, data: bytes) -> bool:
+        if self._odd:
+            data = self._odd + data
+        if len(data) % 2:
+            data, self._odd = data[:-1], data[-1:]
+        else:
+            self._odd = b""
         try:
-            self.proc.stdin.write(data)
+            self.proc.stdin.write(_apply_volume(data))
             return True
         except (BrokenPipeError, ValueError):
             return False
@@ -354,7 +425,7 @@ class SpeechStream:
 
             dur = len(item) / (2 * rate)  # type: ignore[arg-type]
             with self._ref_lock:
-                self._ref.append((clock0 + written_s + ALSA_DELAY_S, _pcm_rms(item)))  # type: ignore[arg-type]
+                self._ref.append((clock0 + written_s + ALSA_DELAY_S, _pcm_rms(item) * volume_gain()))  # type: ignore[arg-type]
             if not self._player.write(item):  # type: ignore[arg-type]
                 break
             written_s += dur
