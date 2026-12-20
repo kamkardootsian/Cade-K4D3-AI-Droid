@@ -457,11 +457,14 @@ def warm_connections() -> None:
     def _go():
         import ai_backend
         import tts_backend
+        import realtime_tts
         for c in (ai_backend.client, tts_backend.client):
             try:
                 c.with_options(timeout=3.0, max_retries=0).models.retrieve(ai_backend.CHAT_MODEL)
             except Exception:
                 pass
+        if tts_backend.TTS_ENGINE == "realtime":
+            realtime_tts.ensure_warm()
     threading.Thread(target=_go, daemon=True).start()
 
 

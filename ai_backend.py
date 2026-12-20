@@ -31,8 +31,13 @@ MEMORY_FILE = ROOT_DIR / "cade_memory.json"
 MEMORY_PATH = ROOT_DIR / "memory" / "long_term.json"
 
 # Models
-CHAT_MODEL = "gpt-4.1-mini"       # main conversation model
-SUMMARIZER_MODEL = "gpt-4.1-mini" # can be same or smaller
+# gpt-4.1-mini is shut down by OpenAI on 14 Jan 2027. gpt-5.4-mini is a
+# reasoning model; with reasoning turned off ("none") it answers as quickly
+# as a chat model. Override in .env with CADE_CHAT_MODEL / CADE_REASONING.
+CHAT_MODEL = os.environ.get("CADE_CHAT_MODEL", "gpt-5.4-mini")   # main conversation model
+SUMMARIZER_MODEL = os.environ.get("CADE_SUMMARIZER_MODEL", CHAT_MODEL)
+VISION_MODEL = os.environ.get("CADE_VISION_MODEL", CHAT_MODEL)
+REASONING_EFFORT = os.environ.get("CADE_REASONING", "none")
 
 # History / memory limits (tweak as you like)
 MAX_HISTORY_MESSAGES = 24   # per session (not counting system)
@@ -45,6 +50,45 @@ TARGET_MEMORY_ITEMS = 40    # after pruning/summarizing, aim for about this many
 client = OpenAI(
     api_key=os.environ.get("OPENAI_API_KEY"),
 )
+
+
+# ---------- CHAT CALLS ----------
+#
+# Newer models don't accept every parameter older ones did (e.g. temperature
+# on reasoning models), and older ones don't know reasoning_effort. Rather
+# than crash, drop whatever a model rejects, remember that, and retry.
+
+_UNSUPPORTED: dict = {}   # model -> set of parameter names it rejected
+_EFFORT_FALLBACK = {"none": "minimal", "minimal": "low"}
+
+
+def chat_create(**kwargs):
+    """client.chat.completions.create with model-appropriate settings."""
+    model = kwargs.get("model", CHAT_MODEL)
+    kwargs.setdefault("model", model)
+    if REASONING_EFFORT and str(model).startswith(("gpt-5", "o")):
+        kwargs.setdefault("reasoning_effort", REASONING_EFFORT)
+    for _ in range(4):
+        for name in _UNSUPPORTED.get(model, ()):
+            kwargs.pop(name, None)
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as e:
+            msg = str(e).lower()
+            status = getattr(e, "status_code", None)
+            if status != 400:
+                raise
+            if "reasoning_effort" in msg and kwargs.get("reasoning_effort") in _EFFORT_FALLBACK:
+                kwargs["reasoning_effort"] = _EFFORT_FALLBACK[kwargs["reasoning_effort"]]
+                print(f"[llm] {model}: trying reasoning_effort={kwargs['reasoning_effort']}")
+                continue
+            bad = [p for p in ("temperature", "reasoning_effort", "max_tokens", "top_p")
+                   if p in kwargs and p in msg]
+            if not bad:
+                raise
+            print(f"[llm] {model} doesn't accept {', '.join(bad)}; leaving it out.")
+            _UNSUPPORTED.setdefault(model, set()).update(bad)
+    return client.chat.completions.create(**kwargs)
 
 
 # ---------- TYPES ----------
@@ -250,7 +294,7 @@ def generate_response(history: History, user_text: str) -> str:
     history.append({"role": "user", "content": user_text})
     _trim_history_inplace(history)
 
-    response = client.chat.completions.create(
+    response = chat_create(
         model=CHAT_MODEL,
         messages=history,
     )
@@ -276,7 +320,7 @@ def generate_response_streaming(history: History, user_text: str) -> Iterator[st
     history.append({"role": "user", "content": user_text})
     _trim_history_inplace(history)
 
-    stream = client.chat.completions.create(
+    stream = chat_create(
         model=CHAT_MODEL,
         messages=history,
         stream=True,
@@ -285,6 +329,8 @@ def generate_response_streaming(history: History, user_text: str) -> Iterator[st
     full_reply_parts: List[str] = []
 
     for chunk in stream:
+        if not chunk.choices:   # e.g. a trailing usage-only chunk
+            continue
         choice = chunk.choices[0]
         delta = choice.delta
         token = getattr(delta, "content", None)
@@ -333,7 +379,7 @@ def extract_memories_from_history(history: History, max_new: int = 5) -> List[st
         {"role": "user", "content": transcript},
     ]
 
-    resp = client.chat.completions.create(
+    resp = chat_create(
         model=SUMMARIZER_MODEL,
         messages=messages,
         temperature=0.2,
@@ -448,7 +494,7 @@ def _prune_and_summarize_memories(facts: List[Dict[str, Any]]) -> List[Dict[str,
         {"role": "user", "content": user_content},
     ]
 
-    resp = client.chat.completions.create(
+    resp = chat_create(
         model=SUMMARIZER_MODEL,
         messages=messages,
         temperature=0.2,

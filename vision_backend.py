@@ -146,8 +146,9 @@ def describe_scene(device_index: int = CAMERA_INDEX, on_capture=None) -> str:
     with open(img_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
 
-    resp = client.chat.completions.create(
-        model="gpt-4.1-mini",  # or any vision-capable model you like
+    import ai_backend
+    resp = ai_backend.chat_create(
+        model=ai_backend.VISION_MODEL,
         messages=[
             {
                 "role": "user",

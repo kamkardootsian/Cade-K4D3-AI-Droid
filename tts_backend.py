@@ -40,9 +40,15 @@ import numpy as np
 from openai import OpenAI
 
 from audio_config import raw_player_cmd
+import realtime_tts
 
 # ---------- CONFIG ----------
 
+# Voice engine:
+#   "realtime" (default): gpt-realtime-2.1-mini via realtime_tts.py.
+#   "speech": the old text-to-speech API. OpenAI shuts it down on 6 Jan 2027;
+#             until then it's also the automatic fallback if Realtime fails.
+TTS_ENGINE = os.environ.get("CADE_TTS", "realtime").strip().lower()
 OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
 OPENAI_TTS_VOICE = "onyx"
 # Optional style steering for gpt-4o-mini-tts (set to None to disable)
@@ -73,6 +79,13 @@ CACHE_DIR = ROOT_DIR / "tts_cache"
 # ---------------------------
 
 client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+
+if TTS_ENGINE == "realtime" and not realtime_tts.AVAILABLE:
+    print("[tts] WARNING: the 'websockets' package is missing, so the new Realtime "
+          "voice can't be used. Install it: venv/bin/pip install websockets. "
+          "Using the old voice API, which OpenAI shuts down on 6 Jan 2027.")
+elif TTS_ENGINE == "realtime":
+    print(f"[tts] Voice: {realtime_tts.REALTIME_MODEL}, '{realtime_tts.VOICE}'")
 
 
 # ---------- AUDIO SOURCES (yield raw PCM bytes) ----------
@@ -113,31 +126,41 @@ def _piper_pcm_stream(text: str) -> Iterator[bytes]:
     proc.wait()
 
 
+def _engines():
+    """Voice sources to try, in order: (name, pcm-iterator factory)."""
+    out = []
+    if TTS_ENGINE == "realtime" and realtime_tts.AVAILABLE:
+        out.append(("Realtime", realtime_tts.pcm_stream))
+    out.append(("OpenAI TTS", _openai_pcm_stream))
+    return out
+
+
 def _synth_stream(text: str) -> tuple[Iterator[bytes], int]:
     """
-    Return (pcm_iterator, sample_rate). Tries OpenAI first; if no key or the
-    request fails before any audio arrives, falls back to Piper if enabled.
+    Return (pcm_iterator, sample_rate). Tries the Realtime voice, then the old
+    TTS API, then Piper if enabled, moving on if one fails before any audio.
     """
     if os.environ.get("OPENAI_API_KEY"):
-        it = _openai_pcm_stream(text)
-        try:
-            first = next(it)
-        except StopIteration:
-            first = None
-        except Exception as e:
-            print(f"[tts] OpenAI TTS failed: {e}")
-            first = None
+        for name, factory in _engines():
+            it = factory(text)
+            try:
+                first = next(it)
+            except StopIteration:
+                first = None
+            except Exception as e:
+                print(f"[tts] {name} failed: {e}")
+                first = None
 
-        if first is not None:
-            def chained():
-                yield first
-                try:
-                    yield from it
-                except Exception as e:
-                    print(f"[tts] OpenAI TTS stream interrupted: {e}")
-            return chained(), PCM_RATE
+            if first is not None:
+                def chained(first=first, it=it, name=name):
+                    yield first
+                    try:
+                        yield from it
+                    except Exception as e:
+                        print(f"[tts] {name} stream interrupted: {e}")
+                return chained(), PCM_RATE
     else:
-        print("[tts] OPENAI_API_KEY not set; skipping OpenAI TTS.")
+        print("[tts] OPENAI_API_KEY not set; skipping OpenAI voices.")
 
     if PIPER_ENABLED:
         print("[tts] Using Piper fallback.")
@@ -457,7 +480,10 @@ def speak(text: str, max_chars: int = 1000) -> None:
 
 
 def _cache_path(text: str) -> Path:
-    key = f"{OPENAI_TTS_MODEL}|{OPENAI_TTS_VOICE}|{OPENAI_TTS_INSTRUCTIONS}|{text}"
+    if TTS_ENGINE == "realtime" and realtime_tts.AVAILABLE:
+        key = f"{realtime_tts.REALTIME_MODEL}|{realtime_tts.VOICE}|{text}"
+    else:
+        key = f"{OPENAI_TTS_MODEL}|{OPENAI_TTS_VOICE}|{OPENAI_TTS_INSTRUCTIONS}|{text}"
     h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
     return CACHE_DIR / f"{h}.pcm"
 
@@ -525,8 +551,9 @@ def prewarm_cache(phrases) -> None:
         if path.exists():
             continue
         try:
-            data = b"".join(_openai_pcm_stream(text))
-            if data:
+            it, rate = _synth_stream(text)
+            data = b"".join(it)
+            if data and rate == PCM_RATE:
                 path.write_bytes(data)
                 print(f"[tts] Cached phrase: {text!r}")
         except Exception as e:

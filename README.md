@@ -319,3 +319,28 @@ The level (10-100%) scales Cade's own audio before it reaches the speaker, so
 100% is the hardware level set in `start_cade.sh` and Cade can't go louder
 than that. It's saved in `cade_settings.json` (git-ignored) and survives
 restarts. The startup chime isn't affected.
+
+## Models (updated December 2026)
+
+OpenAI is retiring the models Cade used, so he now uses:
+
+| Part | Model | Notes |
+|---|---|---|
+| Voice | `gpt-realtime-2.1-mini` (Realtime API) | Replaces `gpt-4o-mini-tts`, which shuts down 6 Jan 2027. Default voice `cedar`. |
+| Brain, vision, memory | `gpt-5.4-mini` | Replaces `gpt-4.1-mini`, which shuts down 14 Jan 2027. Runs with reasoning off (`none`) for speed. |
+| Hearing | `gpt-transcribe` | Unchanged. |
+
+The Realtime voice needs the `websockets` package. Install it into the venv:
+`venv/bin/pip install websockets`.
+
+The voice model is told to read each sentence word for word. If it ever
+changes the wording, the log shows `[tts] Note: voice said ... for ...`.
+
+Settings (in `.env`):
+- `CADE_VOICE`: marin, cedar, ash, ballad, coral, echo, sage, shimmer, verse
+  or alloy.
+- `CADE_TTS=speech`: use the old voice API until it shuts down.
+- `CADE_CHAT_MODEL`, `CADE_VISION_MODEL`, `CADE_SUMMARIZER_MODEL`: override
+  the models.
+- `CADE_REASONING`: none, minimal, low and so on. More reasoning makes
+  replies slower.
