@@ -142,20 +142,48 @@ def _resample_to_16k(audio: np.ndarray, orig_sr: int, target_sr: int = SAMPLE_RA
     return resampled
     
 
-def _record_until_silence() -> np.ndarray:
+def _finish_audio(chunks, device_sr) -> np.ndarray:
+    """Concatenate recorded blocks -> 16 kHz mono for transcription (or empty)."""
+    if not chunks:
+        print("[record] No speech captured.")
+        return np.zeros(0, dtype="float32")
+    audio = np.concatenate(chunks)
+    duration = len(audio) / device_sr
+    print(f"[record] Captured {duration:.2f}s of audio at {device_sr} Hz.")
+    if duration < MIN_SPEECH_DURATION:
+        print("[record] Too short to be real speech, discarding.")
+        return np.zeros(0, dtype="float32")
+    overall_rms = float(np.sqrt(np.mean(audio ** 2)))
+    peak = float(np.max(np.abs(audio)))
+    print(f"[record] RMS: {overall_rms:.4f}, Peak: {peak:.4f}")
+    if peak < 0.01:
+        print("[record] Warning: input level looks very low.")
+    return _resample_to_16k(audio, device_sr, SAMPLE_RATE)
+
+
+# After a pause we start transcribing right away, but keep listening until
+# there has been this much silence in total. If you carry on talking ("Take a
+# look at me... and tell me what I'm holding") recording simply continues and
+# the whole thing is transcribed together. Transcription takes about this
+# long anyway, so a finished sentence costs almost no extra time.
+CONTINUE_WINDOW = float(os.environ.get("CADE_CONTINUE_WINDOW", "1.0"))
+
+
+def _record_until_silence(transcribe_fn=None):
     """
     Listen on the mic and automatically:
     - start when sound passes SILENCE_THRESHOLD
-    - stop after TRAILING_SILENCE seconds of low input
-    - or after MAX_RECORD_TIME
-    Returns: mono float32 numpy array at SAMPLE_RATE (16 kHz) for Whisper.
+    - pause after TRAILING_SILENCE seconds of low input (transcription starts)
+    - stop for good after CONTINUE_WINDOW of silence, or MAX_RECORD_TIME
+    Returns (audio_16k, transcript). transcript is None unless transcribe_fn
+    was given (it runs in the background during the pause).
     """
     dev_index = INPUT_DEVICE_INDEX if INPUT_DEVICE_INDEX is not None else sd.default.device[0]
 
     stream, device_sr, actual_channels = _open_input_stream_for_device(dev_index)
     if stream is None:
         # Could not open the device at any sane rate; bail for this cycle
-        return np.zeros(0, dtype="float32")
+        return np.zeros(0, dtype="float32"), None
 
     block_size = int(device_sr * BLOCK_DURATION)
     chunks = []
@@ -164,11 +192,25 @@ def _record_until_silence() -> np.ndarray:
     speech_started = False
     start_time = time.time()
     last_voice_time = None
+    job = None            # background transcription started at the pause
+    window = CONTINUE_WINDOW if transcribe_fn else TRAILING_SILENCE
 
     print("\n[record] Waiting for speech...")
 
     def rms(x: np.ndarray) -> float:
         return float(np.sqrt(np.mean(x ** 2))) if x.size > 0 else 0.0
+
+    def start_job():
+        audio = _finish_audio(list(chunks), device_sr)
+        j = {"audio": audio, "n": len(chunks), "text": None, "done": threading.Event()}
+        def run():
+            try:
+                j["text"] = transcribe_fn(audio) if audio.size else ""
+                LAST_TURN["stt_done"] = time.time()
+            finally:
+                j["done"].set()
+        threading.Thread(target=run, daemon=True).start()
+        return j
 
     try:
         with stream:
@@ -199,47 +241,45 @@ def _record_until_silence() -> np.ndarray:
                         chunks.append(mono)
                     else:
                         pre_roll.append(mono)
-                else:
-                    chunks.append(mono)
+                    continue
 
-                    if level > SILENCE_THRESHOLD:
-                        last_voice_time = time.time()
-                    else:
-                        if last_voice_time is not None:
-                            silence_time = time.time() - last_voice_time
-                            if silence_time >= TRAILING_SILENCE:
-                                print(
-                                    f"[record] Trailing silence ({silence_time:.2f}s) reached, stopping."
-                                )
-                                LAST_TURN["speech_end"] = last_voice_time
-                                LAST_TURN["record_stop"] = time.time()
-                                break
+                chunks.append(mono)
+                now = time.time()
+                if level > SILENCE_THRESHOLD:
+                    if job is not None:
+                        print("[record] You kept talking; still recording...")
+                        job = None          # discard the partial transcript
+                    last_voice_time = now
+                    continue
+
+                silence_time = now - last_voice_time
+                if job is None and silence_time >= TRAILING_SILENCE:
+                    LAST_TURN["speech_end"] = last_voice_time
+                    LAST_TURN["record_stop"] = now
+                    if not transcribe_fn:
+                        print(f"[record] Trailing silence ({silence_time:.2f}s) reached, stopping.")
+                        break
+                    print(f"[record] Pause ({silence_time:.2f}s): transcribing, still listening...")
+                    job = start_job()
+                elif job is not None and silence_time >= window and job["done"].is_set():
+                    break
 
     except sd.PortAudioError as e:
         print(f"[record] PortAudioError during recording: {e}")
-        return np.zeros(0, dtype="float32")
+        return np.zeros(0, dtype="float32"), None
 
-    if not chunks:
-        print("[record] No speech captured.")
-        return np.zeros(0, dtype="float32")
-
-    audio = np.concatenate(chunks)
-    duration = len(audio) / device_sr
-    print(f"[record] Captured {duration:.2f}s of audio at {device_sr} Hz.")
-
-    if duration < MIN_SPEECH_DURATION:
-        print("[record] Too short to be real speech, discarding.")
-        return np.zeros(0, dtype="float32")
-
-    overall_rms = float(np.sqrt(np.mean(audio ** 2)))
-    peak = float(np.max(np.abs(audio)))
-    print(f"[record] RMS: {overall_rms:.4f}, Peak: {peak:.4f}")
-    if peak < 0.01:
-        print("[record] Warning: input level looks very low.")
-
-    # Resample to 16 kHz for Whisper
-    audio_16k = _resample_to_16k(audio, device_sr, SAMPLE_RATE)
-    return audio_16k
+    if job is not None:
+        job["done"].wait()
+        return job["audio"], job["text"]
+    audio = _finish_audio(chunks, device_sr)
+    if transcribe_fn and audio.size:
+        if LAST_TURN.get("speech_end") is None or LAST_TURN["speech_end"] < start_time:
+            LAST_TURN["speech_end"] = last_voice_time
+        LAST_TURN["record_stop"] = time.time()
+        text = transcribe_fn(audio)
+        LAST_TURN["stt_done"] = time.time()
+        return audio, text
+    return audio, ("" if transcribe_fn else None)
 
 def set_stt_language(lang: str) -> None:
     """
@@ -613,16 +653,14 @@ class BargeInMonitor:
 def listen_and_transcribe_auto() -> str:
     """
     - waits for you to start talking
-    - stops after you pause
+    - stops after you pause (and don't carry on)
     - returns transcription string
     """
-    audio = _record_until_silence()
+    audio, text = _record_until_silence(transcribe_fn=_transcribe_audio)
     if audio.size == 0:
         print("[result] Nothing to transcribe.")
         return ""
-
-    text = _transcribe_audio(audio)
-    LAST_TURN["stt_done"] = time.time()
+    text = text or ""
     print(f"[result] You said: {text!r}")
     return text
 
