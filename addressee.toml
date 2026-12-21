@@ -1,0 +1,99 @@
+# addressee.toml
+#
+# Every knob for Cade's modes and "was that said to me?" detection.
+# Edit, then restart Cade:  systemctl --user restart cade.service
+# Tune with the log:        python addressee.py --report
+
+# ---------------------------------------------------------------------------
+[modes]
+# What Cade boots into: "standby" (wait for a wake phrase), "classic" or
+# "interactive".
+start_mode = "standby"
+# false = the "interactive mode" command is ignored (classic only).
+interactive_enabled = true
+# After "freeze all functions" + "wake up": return to the mode he was in
+# ("previous") or always to "standby".
+unfreeze_to = "previous"
+
+# ---------------------------------------------------------------------------
+[phrases]
+# Said together with his name (in any order), e.g. "Interactive mode, K4",
+# "Cade, interactive mode".
+interactive = ["interactive mode"]
+# Works in every mode. Cade then ignores everything except a wake-up phrase.
+freeze = ["freeze all functions", "freeze all function", "freeze functions"]
+# Said together with his name: "Hey K4, wake up" / "Hey Cade, wake up".
+wake_up = ["wake up"]
+# In interactive mode these always mean standby. Softer goodbyes ("that'll be
+# all", "goodbye") only count when the utterance scores "high" (he's being
+# spoken to), so the TV saying goodbye doesn't put him to sleep.
+standby_explicit = ["standby mode", "stand by mode"]
+
+# ---------------------------------------------------------------------------
+[names]
+# Whole-word matches. "K-4", "K 4" and "K four" are normalised to "k4".
+strong = ["cade", "kade", "k4", "k4d3", "kd3", "cayde", "kaid"]
+# Common mis-hearings: weaker evidence (Kate is also a real name).
+near = ["kate", "katie", "cage", "quade", "kaye", "cady", "katy", "k for", "kay four", "cadie"]
+# Any other word at least this similar to a strong name also counts as
+# "near" (0-1; higher = stricter). Only words of 4+ letters are compared.
+fuzzy_ratio = 0.8
+
+# ---------------------------------------------------------------------------
+[weights]
+# Score = sum of the signals that apply (then clamped to 0..1).
+name_strong = 0.7          # his name: on its own that's "high"
+name_near = 0.4            # a likely mis-hearing of his name
+recent_reply = 0.35        # said within recent_reply_window_s of his last reply
+facing = 0.3               # a face toward the camera during the speech
+no_face_no_name = -0.15    # camera saw nobody facing it, and no name
+speaker = 0.0              # future speaker recognition (no effect yet)
+
+[thresholds]
+# score < medium        -> low: no ChatGPT, kept in the overheard buffer
+# medium <= score < high -> medium: ChatGPT decides respond / check / ignore
+# score >= high         -> high: ChatGPT (expected to respond)
+medium = 0.2
+high = 0.6
+
+# ---------------------------------------------------------------------------
+[timing]
+recent_reply_window_s = 10      # "you just spoke to me" window
+check_cooldown_s = 300          # ask "were you talking to me?" at most this often
+buffer_seconds = 120            # how long overheard speech is kept (memory only)
+buffer_max_items = 30
+conversation_reset_s = 300      # no conversation this long -> fresh history,
+                                # memories saved (he stays in interactive mode)
+
+# ---------------------------------------------------------------------------
+[face]
+enabled = true
+fps = 4                         # face checks per second (cheap at 320 px wide)
+detect_width = 320              # frames are shrunk to this width first
+facing_min_frac = 0.4           # face in this share of frames during speech = facing
+facing_yaw_max = 0.3            # how far the nose may sit off the midpoint between
+                                # the eyes and still count as facing (0.5 = any
+                                # visible face counts; smaller = stricter)
+min_face_width_frac = 0.07      # ignore faces narrower than this share of the
+                                # picture (small faces are often on a TV)
+# Parts of the picture to ignore, e.g. where the TV is. Each region is
+# [left, top, right, bottom] as fractions of the picture (0..1).
+# Example: ignore_regions = [[0.7, 0.1, 1.0, 0.6]]
+ignore_regions = []
+# The eye glances toward the face when "checking". Flip this if it looks the
+# wrong way.
+eye_mirror = false
+
+# ---------------------------------------------------------------------------
+[barge_in]
+# Interactive mode: while Cade talks, the mic is ignored unless what's heard
+# contains his name or a stop word ("Cade, stop", "wait"). Cade keeps talking
+# until that's confirmed, so the TV can't make him stutter.
+# (Classic mode keeps its original interrupt behaviour.)
+interactive_requires_name = true
+
+# ---------------------------------------------------------------------------
+[log]
+path = "logs/addressee.jsonl"   # one JSON line per utterance (git-ignored)
+max_mb = 5                      # then rotated to addressee.jsonl.1
+log_text = true                 # false = log signals and scores only, not words

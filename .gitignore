@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 memory/long_term.json
 cade_settings.json
+
+# Addressee log (contains overheard conversation)
+logs/

@@ -4,7 +4,13 @@ cade_brain.py
 Conversation / state machine layer for K4D3 ("Cade").
 """
 from __future__ import annotations
- 
+
+import sys
+if __name__ == "__main__":
+    # Run as a script: let helper modules (interactive_mode) `import cade_brain`
+    # and get this same module instead of loading a second copy.
+    sys.modules.setdefault("cade_brain", sys.modules[__name__])
+
 import json
 from pathlib import Path
 import re
@@ -36,6 +42,7 @@ from ai_backend import (
 from tts_backend import (speak, speak_cached, prewarm_cache, cached_pcm, SpeechStream,
                          get_volume, set_volume, VOLUME_MIN, VOLUME_MAX)
 from eye_engine import DroidEye   # ?? add this
+import addressee
  
  
 def get_internal_ip():
@@ -223,6 +230,8 @@ def get_streamed_reply(history, user_text: str) -> str:
 WAKE_REPLY = "I'm here. What can I do for you?"
 STANDBY_REPLY = "Okay, going into standby mode."
 JA_MODE_REPLY = "Okay, I will listen in Japanese now."
+FREEZE_REPLY = "Freezing all functions."
+UNFREEZE_REPLY = "Functions restored."
 EN_MODE_REPLY = "英語モードにします。"
 
 # English punctuation needs following whitespace; Japanese 。！？ don't.
@@ -850,9 +859,14 @@ def handle_action(action: str | None,
                   args: Dict | None,
                   history,
                   user_text: str,
-                  eye: DroidEye | None):
+                  eye: DroidEye | None,
+                  followup=None):
     """
     Handle MODE:ACT frames.
+
+    followup(history, prompt, eye, user_text) speaks the model's answer to
+    the tool result; default is the classic MODE:CHAT stream (interactive
+    mode passes its own JSON version).
  
     Supported actions:
     - CHECK_CODE: read a file and let the model comment on it
@@ -1058,6 +1072,8 @@ def handle_action(action: str | None,
     if eye and action_upper != "SEE":   # after SEE, keep looking until Cade speaks
         eye.thinking()
     # Stream the follow-up straight into speech (returns text if interrupted)
+    if followup is not None:
+        return followup(history, followup_prompt, eye, user_text)
     return stream_reply_and_speak(history, followup_prompt, eye, original_user_text=user_text)
  
  
@@ -1118,11 +1134,21 @@ def cade_loop() -> None:
     except Exception as e:
         print(f"[vision] Camera start failed: {e}")
 
+    # Face tracking for interactive mode (only runs while in that mode)
+    tracker = None
+    if addressee.CFG["modes"].get("interactive_enabled", True):
+        try:
+            from face_tracker import FaceTracker
+            tracker = FaceTracker()
+        except Exception as e:
+            print(f"[face] Face tracking unavailable: {e}")
+
     # Pre-synthesize fixed phrases in the background so they play instantly.
     threading.Thread(
         target=prewarm_cache,
         args=([WAKE_REPLY, STANDBY_REPLY, JA_MODE_REPLY, EN_MODE_REPLY,
-               "One moment, let me look."] + ALL_FILLERS,),
+               "One moment, let me look.", FREEZE_REPLY, UNFREEZE_REPLY]
+              + interactive_mode.CACHED_PHRASES + ALL_FILLERS,),
         daemon=True,
     ).start()
  
@@ -1131,133 +1157,252 @@ def cade_loop() -> None:
     if startup_proc is not None:
         startup_proc.wait()
 
+    mode = addressee.CFG["modes"].get("start_mode", "standby")
+    if mode not in ("standby", "classic", "interactive"):
+        mode = "standby"
+    if mode == "interactive" and not addressee.CFG["modes"].get("interactive_enabled", True):
+        mode = "standby"
+    previous = "standby"     # where "wake up" returns to after a freeze
+    wake_text = None
+    greet = True
     while True:
-        # -------- IDLE STATE --------
+        print(f"\n[MODE] {mode}")
+        try:
+            if mode == "standby":
+                mode, wake_text = standby_loop(eye)
+            elif mode == "classic":
+                previous = "classic"
+                mode = run_classic(eye, wake_text or "", greet=greet)
+                wake_text, greet = None, True
+            elif mode == "interactive":
+                previous = "interactive"
+                mode = interactive_mode.run(eye, tracker)
+            elif mode == "frozen":
+                mode = frozen_loop(eye, previous)
+                greet = False
+            else:
+                mode = "standby"
+            if mode == "standby":
+                previous = "standby"
+        except Exception as e:
+            # Never die in a loop: log it and fall back to standby
+            import traceback
+            traceback.print_exc()
+            print(f"[main] {mode} mode crashed ({e}); going to standby.")
+            mode, wake_text = "standby", None
+            time.sleep(1)
+
+
+# --------- MODES ---------
+#
+#   standby      only listens for "Hey K4" (-> classic), "Interactive mode, K4"
+#                (-> interactive) and "Freeze all functions". No ChatGPT.
+#   classic      the original behaviour: a conversation started with "Hey K4",
+#                ended with "standby mode" / "goodbye".
+#   interactive  listens to the room and decides itself (interactive_mode.py).
+#   frozen       deaf to everything except "Hey K4, wake up" (debugging).
+
+def is_freeze_command(text: str) -> bool:
+    return addressee.is_freeze_command(text)
+
+
+def _save_memories_bg(history) -> None:
+    """Save memories from a conversation without delaying the next reply."""
+    def _go(h=history):
+        try:
+            update_long_term_memory_from_history(h, source="conversation")
+        except Exception as e:
+            print(f"[memory] Failed to update long-term memory from history: {e}")
+    threading.Thread(target=_go, daemon=True).start()
+
+
+def standby_loop(eye):
+    """Wait for a wake phrase. Returns (next_mode, utterance)."""
+    interactive_ok = addressee.CFG["modes"].get("interactive_enabled", True)
+    while True:
         print("\n[STATE] IDLE waiting for wake word...")
         if eye:
             eye.idle()
- 
+
         utterance = listen_and_transcribe_auto()
         if not utterance:
             continue
- 
+
         print(f"[IDLE] Heard: {utterance!r}")
- 
+
+        if is_freeze_command(utterance):
+            return "frozen", None
+
+        if interactive_ok and addressee.is_interactive_command(utterance):
+            print("[wake] Interactive mode requested.")
+            if eye:
+                eye.wake_flash()
+            speak_cached(interactive_mode.INTERACTIVE_REPLY)
+            return "interactive", None
+
         if not has_wake_word(utterance):
             print("[wake] No wake word detected (ignoring).")
             continue
+
+        return "classic", utterance
+
+
+def frozen_loop(eye, previous: str) -> str:
+    """Deaf except for 'Hey K4, wake up'. Returns the mode to go back to."""
+    print("[STATE] FROZEN: say 'Hey K4, wake up' to restore functions.")
+    speak_cached(FREEZE_REPLY)
+    if eye:
+        eye.frozen()
+    target = addressee.CFG["modes"].get("unfreeze_to", "previous")
+    if target == "previous":
+        target = previous
+    if target not in ("standby", "classic", "interactive"):
+        target = "standby"
+    while True:
+        utterance = listen_and_transcribe_auto()
+        if utterance and addressee.is_wake_up_command(utterance):
+            print(f"[FROZEN] Wake-up heard; back to {target}.")
+            if eye:
+                eye.wake_flash()
+            speak_cached(UNFREEZE_REPLY)
+            return target
+        if utterance:
+            print("[FROZEN] (ignoring)")
+            if eye:
+                eye.frozen()
+
+
+def run_classic(eye, utterance: str, greet: bool = True) -> str:
+    """
+    The original "Hey K4" conversation, started by `utterance` (normally it
+    contains the wake word). Returns the next mode. greet=False skips "I'm
+    here..." (e.g. right after "Functions restored.").
+    """
+    if eye:
+        eye.wake_flash()
  
+    command = strip_wake_word(utterance)
+    print(f"[wake] Wake word detected. Initial command after strip: {command!r}")
+ 
+    history = new_history()
+ 
+    if eye:
+        eye.listening()
+ 
+    # -------- FIRST RESPONSE --------
+    next_utterance = None   # set when the user interrupts Cade
+    if command:
         if eye:
-            eye.wake_flash()
+            eye.thinking()
+        next_utterance = stream_reply_and_speak(history, command, eye)
+    elif greet:
+        # No explicit command after wake word (cached -> instant)
+        print(f"Cade: {WAKE_REPLY}")
+        if eye:
+            eye.speaking()
+        speak_cached(WAKE_REPLY)
  
-        command = strip_wake_word(utterance)
-        print(f"[wake] Wake word detected. Initial command after strip: {command!r}")
+    if eye:
+        eye.listening()
  
-        history = new_history()
- 
+    # -------- ACTIVE STATE --------
+    active = True
+    while active:
+        print("\n[STATE] ACTIVE listening for next instruction...")
         if eye:
             eye.listening()
  
-        # -------- FIRST RESPONSE --------
-        next_utterance = None   # set when the user interrupts Cade
-        if command:
-            if eye:
-                eye.thinking()
-            next_utterance = stream_reply_and_speak(history, command, eye)
+        if next_utterance is not None:
+            # User barged in: use what they said instead of listening again
+            user_utterance, next_utterance = next_utterance, None
+            if not user_utterance or is_stop_phrase(user_utterance):
+                print("[barge-in] Stopped talking; listening.")
+                continue
         else:
-            # No explicit command after wake word (cached -> instant)
-            print(f"Cade: {WAKE_REPLY}")
+            user_utterance = listen_and_transcribe_auto()
+        if not user_utterance:
+            continue
+ 
+        print(f"[ACTIVE] Heard: {user_utterance!r}")
+
+        if is_freeze_command(user_utterance):
+            _save_memories_bg(history)
+            return "frozen"
+
+        if (addressee.CFG["modes"].get("interactive_enabled", True)
+                and addressee.is_interactive_command(user_utterance)):
+            _save_memories_bg(history)
             if eye:
-                eye.speaking()
-            speak_cached(WAKE_REPLY)
+                eye.wake_flash()
+            speak_cached(interactive_mode.INTERACTIVE_REPLY)
+            return "interactive"
+ 
+        if is_ip_question(user_utterance):
+            ip = get_internal_ip()
+            reply = f"My internal IP address is {ip}."
+            speak(reply)
+            continue
+        # ---- Language mode switching ----
+        utt = user_utterance.lower()
+
+        # Switch to Japanese if user asks in English or Japanese
+        if any(x in utt for x in [
+            "japanese mode",
+            "switch to japanese",
+            "japanese please",
+            "日本語モード",
+            "日本語で聞いて",
+            "日本語でお願い"
+        ]):
+            set_stt_language("ja")
+            speak_cached(JA_MODE_REPLY)
+            continue
+
+        # Switch back to English if user speaks in Japanese
+        if current_language() != "en" and wants_english(utt):
+            set_stt_language("en")
+            speak_cached(EN_MODE_REPLY)
+            continue
+ 
+        if is_shutdown(user_utterance):
+            print("Cade: Okay, shutting down. Thank you.")
+
+            # Save memories in the background so the standby reply is instant
+            def _save_memories(h=history):
+                try:
+                    update_long_term_memory_from_history(h, source="conversation")
+                except Exception as e:
+                    print(f"[memory] Failed to update long-term memory from history: {e}")
+            threading.Thread(target=_save_memories, daemon=True).start()
+
+            if eye:
+                eye.standby()
+            speak_cached(STANDBY_REPLY)
+            return "standby"
+
+ 
+        if has_wake_word(user_utterance):
+            user_utterance = strip_wake_word(user_utterance)
+            print(f"[ACTIVE] Wake word stripped mid-session: {user_utterance!r}")
+            if not user_utterance:
+                continue
+ 
+        if not user_utterance:
+            continue
+ 
+        if eye:
+            eye.thinking()
+ 
+        # Stream reply -> speech in real time (returns text if interrupted)
+        next_utterance = stream_reply_and_speak(history, user_utterance, eye)
  
         if eye:
             eye.listening()
- 
-        # -------- ACTIVE STATE --------
-        active = True
-        while active:
-            print("\n[STATE] ACTIVE listening for next instruction...")
-            if eye:
-                eye.listening()
- 
-            if next_utterance is not None:
-                # User barged in: use what they said instead of listening again
-                user_utterance, next_utterance = next_utterance, None
-                if not user_utterance or is_stop_phrase(user_utterance):
-                    print("[barge-in] Stopped talking; listening.")
-                    continue
-            else:
-                user_utterance = listen_and_transcribe_auto()
-            if not user_utterance:
-                continue
- 
-            print(f"[ACTIVE] Heard: {user_utterance!r}")
- 
-            if is_ip_question(user_utterance):
-                ip = get_internal_ip()
-                reply = f"My internal IP address is {ip}."
-                speak(reply)
-                continue
-            # ---- Language mode switching ----
-            utt = user_utterance.lower()
 
-            # Switch to Japanese if user asks in English or Japanese
-            if any(x in utt for x in [
-                "japanese mode",
-                "switch to japanese",
-                "japanese please",
-                "日本語モード",
-                "日本語で聞いて",
-                "日本語でお願い"
-            ]):
-                set_stt_language("ja")
-                speak_cached(JA_MODE_REPLY)
-                continue
 
-            # Switch back to English if user speaks in Japanese
-            if current_language() != "en" and wants_english(utt):
-                set_stt_language("en")
-                speak_cached(EN_MODE_REPLY)
-                continue
- 
-            if is_shutdown(user_utterance):
-                print("Cade: Okay, shutting down. Thank you.")
+import interactive_mode   # last: it uses this module's helpers
 
-                # Save memories in the background so the standby reply is instant
-                def _save_memories(h=history):
-                    try:
-                        update_long_term_memory_from_history(h, source="conversation")
-                    except Exception as e:
-                        print(f"[memory] Failed to update long-term memory from history: {e}")
-                threading.Thread(target=_save_memories, daemon=True).start()
 
-                if eye:
-                    eye.standby()
-                speak_cached(STANDBY_REPLY)
-                active = False
-                break
-
- 
-            if has_wake_word(user_utterance):
-                user_utterance = strip_wake_word(user_utterance)
-                print(f"[ACTIVE] Wake word stripped mid-session: {user_utterance!r}")
-                if not user_utterance:
-                    continue
- 
-            if not user_utterance:
-                continue
- 
-            if eye:
-                eye.thinking()
- 
-            # Stream reply -> speech in real time (returns text if interrupted)
-            next_utterance = stream_reply_and_speak(history, user_utterance, eye)
- 
-            if eye:
-                eye.listening()
- 
- 
 if __name__ == "__main__":
     try:
         cade_loop()

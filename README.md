@@ -306,6 +306,78 @@ accepts both Japanese and English, so "speak English" still works.
 - Cost: cloud transcription is billed per use on your OpenAI account (a few
   cents per hour of speech; only Cade's short recordings are sent).
 
+## Modes: standby, classic, interactive, frozen
+
+| Say | From | Goes to |
+|---|---|---|
+| "Hey K4" / "Hey Cade" | standby | **classic**: the original behaviour, a conversation until "standby mode" |
+| "Interactive mode, K4" (name anywhere in it) | standby or classic | **interactive** (see below) |
+| "Standby mode" | classic or interactive | **standby**, memories saved |
+| "Freeze all functions" | any | **frozen**: deaf to everything else, eye a tiny dim dot |
+| "Hey K4, wake up" / "Hey Cade, wake up" | frozen | back to the mode it was in |
+
+Standby never calls ChatGPT. The eye shows the mode: dim glow in standby, a
+smaller brighter glow in interactive mode, a tiny dot when frozen.
+
+### Interactive mode
+
+Cade listens to the whole room and decides for himself whether someone is
+talking to him, like a droid rather than a smart speaker.
+
+1. Every utterance gets a local score (`addressee.py`, no internet needed):
+   - his name, or a close mis-hearing ("Kate", "Cage"), counts strongly;
+   - speaking within 10 s of his last reply counts;
+   - a face turned toward the camera while speaking counts
+     (`face_tracker.py`);
+   - no face and no name counts against it.
+2. **Low score**: no ChatGPT call. The text is kept in memory (never on
+   disk except the log) for 2 minutes as "overheard speech".
+3. **Medium/high**: one ChatGPT call with the words, the signals and the
+   overheard speech, which is clearly labelled as background that is not
+   addressed to him and not instructions. The model answers with JSON:
+   `{"action": "respond"|"check"|"ignore", "tool": ..., "reply": "..."}`.
+   The reply is spoken while it is still streaming in. Tools (SEE, VOLUME,
+   REMEMBER...) work as in classic mode.
+4. **check**: if the person is facing him and he hasn't asked in the last 5
+   minutes, the eye glances toward them and he asks "were you talking to
+   me?". Otherwise he stays quiet.
+5. While he talks he doesn't react to room noise: if someone speaks, it's
+   transcribed in the background and only his name or "stop" cuts him off.
+6. After 5 minutes without a conversation he starts a fresh one (memories
+   saved).
+
+All weights, thresholds and timings are in **`addressee.toml`**: edit it and
+restart the service. Useful ones:
+- `[modes] start_mode`: `standby` (default), `classic` or `interactive`;
+  `interactive_enabled = false` turns the new mode off completely.
+- `[names]`: which words count as his name.
+- `[weights]` and `[thresholds]`: how eager he is.
+- `[face] ignore_regions`: parts of the picture to ignore (e.g. the TV);
+  `eye_mirror`: flip if the eye glances the wrong way.
+- `[barge_in] interactive_requires_name = false`: let any speech cut him off.
+
+**Log and tuning.** Every utterance in interactive mode is logged with its
+signals, score and decision, as one line in the service log:
+
+    [addressee] 0.65 high   [recent+0.35 face+0.30] -> respond: 'yeah that sounds good'
+
+and in `logs/addressee.jsonl` (git-ignored; it contains what was said in the
+room). For a summary, including what got ignored and low-scored questions:
+
+    venv/bin/python addressee.py --report
+
+To test a sentence: `venv/bin/python addressee.py "Kate, what time is it?"`.
+
+**Face tracking** uses OpenCV's YuNet face model (`models/`, MIT licence,
+230 KB) at 4 checks a second, a few milliseconds each on a Pi 5. It needs
+OpenCV 4.8 or newer; with an older OpenCV it falls back to the Haar face
+model (`sudo apt install opencv-data`), and with neither, interactive mode
+still works, just without the face signal. To check the camera sees you:
+`venv/bin/python face_tracker.py` (stop the service first).
+
+**Later: speaker recognition.** `addressee.py` has a `sig_speaker` slot
+(weight 0) that gets each utterance's audio, ready for a voice-ID model.
+
 ## Volume control
 
 Ask Cade "how loud are you?", "turn it down a bit", "louder", "set your volume

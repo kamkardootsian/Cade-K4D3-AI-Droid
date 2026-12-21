@@ -96,12 +96,38 @@ class _Camera:
         return frame
 
 
+    def peek(self, timeout: float = 0.2):
+        """
+        The newest frame the background loop grabbed, or None if the camera
+        isn't ready or is busy. Never blocks for long (used by face tracking).
+        """
+        if self.cap is None or not self.ready.is_set():
+            return None
+        if not self.lock.acquire(timeout=timeout):
+            return None
+        try:
+            if self.cap is None:
+                return None
+            ok, frame = self.cap.retrieve()
+        finally:
+            self.lock.release()
+        return frame if ok else None
+
+
 _camera = _Camera(CAMERA_INDEX)
 
 
 def start_camera() -> None:
     """Open the camera now (call at startup, before conversations begin)."""
     _camera.start()
+
+
+def peek_frame():
+    """Latest camera frame (rotated like snapshots), or None. Non-blocking."""
+    frame = _camera.peek()
+    if frame is not None and CAMERA_ROTATION in _ROTATIONS:
+        frame = cv2.rotate(frame, _ROTATIONS[CAMERA_ROTATION])
+    return frame
 
 
 def _save_snapshot(frame) -> Path:

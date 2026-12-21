@@ -126,6 +126,26 @@ class DroidEye:
         """Dimmer glow when going back to sleep / standby."""
         self._draw_eye(brightness=30)
 
+    def interactive_idle(self):
+        """Interactive mode: a smaller, livelier glow than classic idle, so you
+        can tell at a glance that Cade is listening to the room."""
+        self._draw_eye(brightness=125, scale=0.85)
+
+    def frozen(self):
+        """All functions frozen: a tiny dim dot (deaf until 'Hey K4, wake up')."""
+        self._draw_eye(brightness=22, scale=0.35)
+
+    def glance_at(self, nx: float, ny: float, brightness=200, scale=0.9):
+        """
+        Look toward a spot in the camera image. nx, ny run from -1 (left/top)
+        to 1 (right/bottom) as the camera sees it; the caller decides about
+        mirroring. Stays there until another eye state is drawn.
+        """
+        nx = max(-1.0, min(1.0, float(nx)))
+        ny = max(-1.0, min(1.0, float(ny)))
+        self._glide(nx * self.radius * 0.7, ny * self.radius * 0.45,
+                    duration=0.2, brightness=brightness, scale=scale)
+
     # -------------------------------------------------------------
     # LOOKING AROUND (used while Cade is "seeing" with the camera)
     # -------------------------------------------------------------

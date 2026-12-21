@@ -23,6 +23,7 @@ from openai import OpenAI
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROMPT_FILE = ROOT_DIR / "cade_system_prompt.txt"
+INTERACTIVE_PROMPT_FILE = ROOT_DIR / "cade_interactive_prompt.txt"
 
 # Legacy auto-extracted memory store
 MEMORY_FILE = ROOT_DIR / "cade_memory.json"
@@ -82,7 +83,8 @@ def chat_create(**kwargs):
                 kwargs["reasoning_effort"] = _EFFORT_FALLBACK[kwargs["reasoning_effort"]]
                 print(f"[llm] {model}: trying reasoning_effort={kwargs['reasoning_effort']}")
                 continue
-            bad = [p for p in ("temperature", "reasoning_effort", "max_tokens", "top_p")
+            bad = [p for p in ("temperature", "reasoning_effort", "max_tokens", "top_p",
+                               "response_format")
                    if p in kwargs and p in msg]
             if not bad:
                 raise
@@ -261,6 +263,87 @@ def new_history() -> History:
         {"role": "system", "content": system_content}
     ]
     return history
+
+
+# ---------- INTERACTIVE MODE (JSON replies) ----------
+#
+# In interactive mode Cade hears everything said in the room, so every reply
+# is a small JSON object: should he respond, check ("were you talking to
+# me?") or ignore it, an optional tool call, and what to say. Keys come in
+# this order, so the decision arrives first and the reply can be spoken
+# while it is still streaming in.
+
+INTERACTIVE_TOOLS = ["SEE", "REMEMBER", "FORGET", "VOLUME", "CHECK_CODE"]
+
+INTERACTIVE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "cade_turn",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["respond", "check", "ignore"]},
+                "tool": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "enum": INTERACTIVE_TOOLS},
+                                "args_json": {"type": "string"},
+                            },
+                            "required": ["name", "args_json"],
+                            "additionalProperties": False,
+                        },
+                    ]
+                },
+                "reply": {"type": "string"},
+            },
+            "required": ["action", "tool", "reply"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _persona_text() -> str:
+    """The character part of the main prompt (before the MODE:CHAT/ACT format rules)."""
+    base = _load_system_prompt()
+    cut = base.find("You MUST always respond")
+    return (base[:cut] if cut > 0 else base).strip()
+
+
+def new_interactive_history() -> History:
+    """Fresh history for interactive mode: persona + memories + JSON rules."""
+    rules = (INTERACTIVE_PROMPT_FILE.read_text(encoding="utf-8").strip()
+             if INTERACTIVE_PROMPT_FILE.exists() else
+             'Reply only with JSON: {"action": "respond"|"check"|"ignore", '
+             '"tool": null, "reply": "..."}')
+    memories = load_long_term_memory() or "No prior memories."
+    system_content = (
+        f"{_persona_text()}\n\n{rules}\n\n"
+        "You also have some remembered facts about the user and past interactions.\n"
+        "Use them when relevant, but do not hallucinate additional details.\n\n"
+        f"Memories:\n{memories}"
+    )
+    return [{"role": "system", "content": system_content}]
+
+
+def stream_chat(messages: History, **kwargs) -> Iterator[str]:
+    """Stream text tokens for an exact message list (no history bookkeeping)."""
+    stream = chat_create(model=kwargs.pop("model", CHAT_MODEL), messages=messages,
+                         stream=True, **kwargs)
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        token = getattr(chunk.choices[0].delta, "content", None)
+        if token:
+            yield token
+
+
+def trim_history(history: History) -> None:
+    _trim_history_inplace(history)
 
 
 # ---------- HISTORY TRIMMING ----------

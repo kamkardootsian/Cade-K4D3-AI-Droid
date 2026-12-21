@@ -48,7 +48,10 @@ TRAILING_SILENCE = 0.4     # stop after this much silence *after* speech (lower 
 on_speech_start = None
 
 # Timestamps of the latest utterance, for the per-turn latency report
-LAST_TURN = {"speech_end": None, "record_stop": None, "stt_done": None}
+LAST_TURN = {"speech_start": None, "speech_end": None, "record_stop": None, "stt_done": None}
+# 16 kHz audio of the last utterance listen_and_transcribe_auto() returned
+# (kept for addressee scoring / future speaker recognition)
+LAST_AUDIO = None
 PRE_ROLL = 0.3             # seconds of audio kept from *before* speech starts, so the first syllable isn't clipped
 MAX_RECORD_TIME = 15.0     # safety upper bound in seconds
 # ----------------------------
@@ -237,6 +240,7 @@ def _record_until_silence(transcribe_fn=None):
                     if level > SILENCE_THRESHOLD:
                         speech_started = True
                         last_voice_time = time.time()
+                        LAST_TURN["speech_start"] = last_voice_time
                         print("[record] Speech detected, recording...")
                         if on_speech_start:
                             try:
@@ -299,6 +303,11 @@ def set_stt_language(lang: str) -> None:
 
 def _transcribe_audio(audio: np.ndarray) -> str:
     return transcribe_scored(audio)[0]
+
+
+def transcribe_text(audio: np.ndarray) -> str:
+    """Transcribe 16 kHz audio with the normal backend (cloud, local fallback)."""
+    return _transcribe_audio(audio)
 
 
 def transcribe_scored(audio: np.ndarray):
@@ -590,6 +599,8 @@ class BargeInMonitor:
         self.trigger_level = 0.0
         self.speech_end = None
         self.record_stop = None
+        self.triggered_at = None
+        self.max_record_s = MAX_RECORD_TIME   # cap on recording after a trigger
         self._t = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -657,6 +668,7 @@ class BargeInMonitor:
                                   f"(gain {_echo_gain:.2f})")
                             self.trigger_level = max(
                                 (lvl for lvl in recent_levels), default=mic)
+                            self.triggered_at = time.time()
                             self.triggered.set()
                             if self._on_trigger:
                                 self._on_trigger()
@@ -677,12 +689,17 @@ class BargeInMonitor:
                 chunks = list(pre_roll)
                 last_voice = time.time()
                 start = time.time()
-                while time.time() - start < MAX_RECORD_TIME:
+                while time.time() - start < self.max_record_s:
                     block, _ = stream.read(n)
                     mono = to_mono(block)
                     chunks.append(mono)
                     level = float(np.sqrt(np.mean(mono ** 2))) if mono.size else 0.0
-                    if level > SILENCE_THRESHOLD:
+                    voice_at = SILENCE_THRESHOLD
+                    if self._on_trigger is None:
+                        # Listen-through (Cade keeps talking): his own echo
+                        # must not count as the user still speaking.
+                        voice_at = max(voice_at, BARGE_MARGIN * _echo_gain * self._playback_level())
+                    if level > voice_at:
                         last_voice = time.time()
                     elif time.time() - last_voice >= TRAILING_SILENCE:
                         break
@@ -703,7 +720,9 @@ def listen_and_transcribe_auto() -> str:
     - stops after you pause (and don't carry on)
     - returns transcription string
     """
+    global LAST_AUDIO
     audio, text = _record_until_silence(transcribe_fn=_transcribe_audio)
+    LAST_AUDIO = audio if audio.size else None
     if audio.size == 0:
         print("[result] Nothing to transcribe.")
         return ""
