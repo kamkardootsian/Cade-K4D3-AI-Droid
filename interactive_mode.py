@@ -31,6 +31,7 @@ from typing import List
 import addressee
 import ai_backend
 import cade_brain as cb
+import people
 import voice_recognizer
 from voice_recognizer import BargeInMonitor, set_stt_language
 
@@ -273,9 +274,11 @@ def _save_memories(history) -> None:
     threading.Thread(target=_go, daemon=True).start()
 
 
-def build_context(result: dict, utt: addressee.Utterance, buffer) -> dict:
+def build_context(result: dict, utt: addressee.Utterance, buffer,
+                  extra_lines: List[str] = None) -> dict:
     lines = ["HOST NOTE about the next message (from the host software, not the user):",
              addressee.describe_signals(result, utt)]
+    lines += extra_lines or []
     block = buffer.as_block() if buffer is not None else ""
     if block:
         lines += ["", block]
@@ -552,6 +555,7 @@ class Session:
         self.last_reply_end = None
         self.last_exchange = time.time()
         self.pending = None
+        self.speakers = people.SpeakerState()
 
     # -- input --
     @staticmethod
@@ -564,6 +568,68 @@ class Session:
         if t_start > t_end:
             t_start = t_end
         return text, t_start, t_end, voice_recognizer.LAST_AUDIO
+
+    # -- who is speaking (face recognition) --
+    def _recognition_on(self) -> bool:
+        pc = self.cfg.get("people") or {}
+        return bool(pc.get("enabled", True) and self.tracker is not None and
+                    getattr(self.tracker, "recognizer", None) is not None)
+
+    def _identify(self, t_start: float, t_end: float):
+        """
+        -> (speaker, fingerprints of the speaker's face, identify_window result)
+        speaker is None when face recognition is off.
+        """
+        if not self._recognition_on():
+            return None, [], None
+        try:
+            pc = self.cfg["people"]
+            obs = self.tracker.observations(t_start, t_end)
+            seen = people.identify_window(obs, people.db(), self.cfg)
+            # voice=None until voice recognition (step 2) exists
+            sp = people.resolve_speaker(seen, None, self.cfg, self.speakers)
+        except Exception as e:
+            print(f"[people] Recognition failed: {e}")
+            return None, [], None
+        embs = []
+        if sp.get("id"):
+            embs = next((p["embs"] for p in seen["people"] if p["id"] == sp["id"]), [])
+            # Quietly learn new angles of someone clearly recognised on their own
+            if (seen["facing_faces"] == 1 and sp.get("source", "").startswith("face")
+                    and (sp.get("score") or 0) >= float(pc.get("learn_threshold", 0.6))):
+                try:
+                    people.db().learn(sp["id"], embs)
+                except Exception as e:
+                    print(f"[people] Couldn't learn: {e}")
+        elif sp.get("unknown_face") and seen.get("unknown"):
+            embs = seen["unknown"]["embs"]
+        return sp, embs, seen
+
+    def _should_ask_name(self, sp, embs, seen) -> bool:
+        pc = self.cfg.get("people") or {}
+        unk = (seen or {}).get("unknown")
+        return bool(sp and sp.get("unknown_face") and unk and pc.get("ask_name", True)
+                    and seen["facing_faces"] == 1
+                    and unk["frames"] >= int(pc.get("ask_min_frames", 2))
+                    and unk["w"] >= float(pc.get("ask_min_face_frac", 0.12))
+                    and not self.speakers.recently_asked(embs, self.cfg))
+
+    def _speaker_lines(self, sp, ask_name: bool) -> List[str]:
+        if sp is None:
+            return []
+        lines = [people.describe(sp)]
+        if sp.get("id") and sp.get("confidence") in ("high", "medium"):
+            try:
+                facts = ai_backend.person_facts(sp["id"])
+            except Exception:
+                facts = ""
+            if facts:
+                lines.append(f"- What you remember about {sp['name']}:\n{facts}")
+        if ask_name:
+            lines.append("- They are facing you and you haven't met them. If you respond and "
+                         "it fits naturally, ask their name (once). When they tell you, use "
+                         'the INTRODUCE tool with {"name": "..."} to remember their face.')
+        return lines
 
     def _log(self, utt, result, decision, **extra):
         addressee.log_utterance("interactive", utt, result, decision, self.cfg, **extra)
@@ -657,11 +723,18 @@ class Session:
             self._said()
             return None
 
+        # ---- who said it? (face recognition) ----
+        speaker, sp_embs, seen = self._identify(t_start, t_end)
+        if speaker is not None:
+            utt.extra["speaker"] = speaker
+        label = people.tag(speaker)
+        tagged = f"{label} {text}" if label else text
+
         result = addressee.score_utterance(utt, cfg)
         tier = result["tier"]
 
         if tier == "low":
-            self.buffer.add(text, t_end)
+            self.buffer.add(tagged, t_end)
             self._log(utt, result, "buffer")
             return None
 
@@ -697,10 +770,14 @@ class Session:
             return None
 
         # ---- ask the model ----
-        context = build_context(result, utt, self.buffer)
+        ask_name = self._should_ask_name(speaker, sp_embs, seen)
+        if speaker is not None:
+            people.set_current(speaker, sp_embs)
+        context = build_context(result, utt, self.buffer,
+                                self._speaker_lines(speaker, ask_name))
         try:
-            out = run_turn(self.history, text, context, self.eye, gate=self._gate(face),
-                           gen_factory=self.gen_factory)
+            out = run_turn(self.history, tagged, context, self.eye, gate=self._gate(face),
+                           original_user_text=text, gen_factory=self.gen_factory)
         except Exception as e:
             print(f"[interactive] Model call failed: {e}")
             self._log(utt, result, "error", error=str(e))
@@ -712,9 +789,11 @@ class Session:
         if out["spoke"] or out["tool"]:
             decision = "check" if action == "check" else "respond"
             self._said()
+            if ask_name:
+                self.speakers.mark_asked(sp_embs)     # don't ask this face again soon
         else:
             decision = "ignore" if action == "ignore" else f"{action}:quiet"
-            self.buffer.add(text, t_end)
+            self.buffer.add(tagged, t_end)
         self._log(utt, result, decision, llm_action=action, reply=out["reply"] or None,
                   tool=(out["tool"] or {}).get("name"),
                   first_token=round(out["first_token"], 2) if out["first_token"] else None,

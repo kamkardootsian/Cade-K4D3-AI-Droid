@@ -375,8 +375,64 @@ model (`sudo apt install opencv-data`), and with neither, interactive mode
 still works, just without the face signal. To check the camera sees you:
 `venv/bin/python face_tracker.py` (stop the service first).
 
-**Later: speaker recognition.** `addressee.py` has a `sig_speaker` slot
-(weight 0) that gets each utterance's audio, ready for a voice-ID model.
+## Face recognition: who is talking
+
+Cade remembers faces, so he knows who he's talking to and what he knows
+about them.
+
+- **Meeting someone**: in interactive mode, when someone he doesn't know
+  faces him and talks to him, he may ask their name (once; not people on the
+  TV, which are too small and not facing him while talking to him). When
+  they say it, he saves their face (`INTRODUCE`). You can also just say
+  "Cade, I'm Sean, remember my face".
+- **Recognising**: each thing said in interactive mode is tagged with who
+  said it, e.g. `[Sean] what's for dinner?`, `[unfamiliar person] hi`,
+  `[Sean or Maya?] ...` (two people facing him) or `[unseen speaker] ...`.
+  With several people he keeps track of who asked what, and asks if he can't
+  tell. In classic mode he takes one quick look when you say "Hey K4".
+- **Per-person memories**: "remember that I love chess" is stored as a fact
+  about the person talking, and he's reminded of it only when they're
+  talking to him. General facts (the house, projects) are shared as before.
+- **Getting better**: when he's sure who someone is, he quietly saves new
+  angles and lighting of their face (up to 20 per person).
+- **Forgetting**: "Cade, forget my face" (or "forget Maya") deletes their
+  face file and everything he remembered about them.
+
+**Privacy.** Faces are stored only on the Pi, as "face fingerprints" (128
+numbers per sample, no photos) in `people/<name>.json`, which is git-ignored
+and never uploaded. Recognition runs on the Pi; only names (and the facts
+you asked him to remember) go to OpenAI, never images or fingerprints.
+
+**On the Pi** (stop the service first for `add` and `watch`, they need the
+camera; `list`, `rename` and `forget` work any time):
+
+    venv/bin/python people.py list            # who he knows
+    venv/bin/python people.py add Sean        # save the face in front of the camera
+    venv/bin/python people.py watch           # live: who does he see, and scores
+    venv/bin/python people.py rename Sean "Sean A"
+    venv/bin/python people.py forget Maya     # face file + memories about them
+
+**How it works.** The face tracker (YuNet) finds faces 4 times a second;
+twice a second, faces turned toward the camera get a fingerprint from
+OpenCV's SFace model (`models/`, Apache 2.0, 10 MB, about 20 ms per face on a
+Pi 5). A face is matched against everyone's saved samples: the same person
+usually scores 0.6-0.9, different people under 0.35.
+
+**Tuning** (`[people]` in `addressee.toml`): the log line shows who was
+recognised and the score:
+
+    [addressee] 1.00 high [name+0.70 face+0.30] (facing 100%; who: Sean (face 0.79, high)) -> respond: ...
+
+If someone is mistaken for someone else, raise `match_threshold` (0.40);
+if he often fails to recognise people, lower it, or add samples with
+`people.py add NAME` in different light. `ask_name = false` stops him asking
+strangers their name.
+
+**Next: voice recognition.** People files already have a `voice` slot, and
+the speaker logic is written for it: face and voice agreeing makes him sure;
+if they disagree he trusts the face, unless both are very confident, in
+which case he asks ("that sounded like Sean, but I only see Maya: who was
+speaking?"). Voice alone will cover talking to him from another room.
 
 ## Time and web search
 

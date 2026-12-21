@@ -113,7 +113,7 @@ def _load_system_prompt() -> str:
 
 # ---------- NEW LONG-TERM MEMORY (memory/long_term.json) ----------
 
-def load_long_term_memory(max_chars: int = 1500) -> str:
+def load_long_term_memory(max_chars: int = 1500, exclude_people: bool = True) -> str:
     """
     Returns a combined memory string (max_chars limit) from memory/long_term.json,
     sorted by importance (desc).
@@ -144,6 +144,12 @@ def load_long_term_memory(max_chars: int = 1500) -> str:
     if not isinstance(facts, list):
         return ""
 
+    # Facts about someone Cade knows by face are shown only while that
+    # person is talking to him (see person_facts()).
+    if exclude_people:
+        known = _known_person_ids()
+        facts = [f for f in facts if f.get("person_id") not in known]
+
     # Sort by importance (desc)
     facts = sorted(facts, key=lambda f: -f.get("importance", 5))
 
@@ -161,6 +167,71 @@ def load_long_term_memory(max_chars: int = 1500) -> str:
         total += cost
 
     return "\n".join(buf)
+
+
+def _known_person_ids() -> set:
+    try:
+        import people
+        return people.db().ids()
+    except Exception:
+        return set()
+
+
+def _read_facts() -> List[dict]:
+    try:
+        with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+            facts = json.load(f).get("facts", [])
+        return facts if isinstance(facts, list) else []
+    except Exception:
+        return []
+
+
+def _write_facts(facts: List[dict]) -> None:
+    data = {}
+    try:
+        if MEMORY_PATH.exists():
+            with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+    except Exception:
+        data = {}
+    data["facts"] = facts
+    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MEMORY_PATH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    tmp.replace(MEMORY_PATH)
+
+
+def person_facts(person_id: str, max_chars: int = 800) -> str:
+    """Bullet list of what Cade remembers about one person ('' if nothing)."""
+    if not person_id:
+        return ""
+    facts = [f for f in _read_facts() if f.get("person_id") == person_id]
+    facts.sort(key=lambda f: (-f.get("importance", 5), str(f.get("created", ""))))
+    buf, total = [], 0
+    for f in facts:
+        t = str(f.get("text", "")).strip()
+        if not t or total + len(t) + 2 > max_chars:
+            continue
+        buf.append("- " + t)
+        total += len(t) + 2
+    return "\n".join(buf)
+
+
+def forget_person_facts(person_id: str) -> int:
+    """Delete every fact about one person. Returns how many were removed."""
+    facts = _read_facts()
+    keep = [f for f in facts if f.get("person_id") != person_id]
+    if len(keep) != len(facts):
+        try:
+            _write_facts(keep)
+        except Exception as e:
+            print(f"[memory] Couldn't update long_term.json: {e}")
+            return 0
+    return len(facts) - len(keep)
+
+
+PERSON_FACTS_MAX = 25      # facts kept per known person
 
 
 def compress_memory(max_chars: int = 3000) -> None:
@@ -181,10 +252,22 @@ def compress_memory(max_chars: int = 3000) -> None:
     if not isinstance(facts, list):
         return
 
+    # Facts about known people have their own allowance per person
+    known = _known_person_ids()
+    personal: Dict[str, List[dict]] = {}
+    general: List[dict] = []
+    for f in facts:
+        (personal.setdefault(f["person_id"], []) if f.get("person_id") in known
+         else general).append(f)
+
     # Sort by importance (desc)
-    facts_sorted = sorted(facts, key=lambda f: -f.get("importance", 5))
+    facts_sorted = sorted(general, key=lambda f: -f.get("importance", 5))
 
     kept: List[dict] = []
+    for items in personal.values():
+        items.sort(key=lambda f: str(f.get("created", "")), reverse=True)   # newest...
+        items.sort(key=lambda f: -f.get("importance", 5))                    # ...within importance
+        kept += items[:PERSON_FACTS_MAX]
     total = 0
 
     for f in facts_sorted:
@@ -244,6 +327,23 @@ def _date_note() -> str:
             "use WEB_SEARCH; for the exact current time, use TIME.")
 
 
+def _people_note() -> str:
+    """Who Cade knows by face (names only; fingerprints never leave the Pi)."""
+    try:
+        import people
+        if not people.enabled():
+            return ""
+        d = people.db()
+        names = sorted(d.name(pid) for pid in d.ids())
+    except Exception:
+        return ""
+    if not names:
+        return ("\n\nYou can recognise people by face, but you don't know anyone's face "
+                "yet.")
+    return ("\n\nPeople you know by face: " + ", ".join(names) + ". What you remember "
+            "about one of them is shown when they're talking to you.")
+
+
 def new_history() -> History:
     """
     Create a fresh history for a new ACTIVE session.
@@ -263,7 +363,7 @@ def new_history() -> History:
         combined_memory = "No prior memories."
 
     system_content = (
-        f"{base_prompt}\n\n{_date_note()}\n\n"
+        f"{base_prompt}\n\n{_date_note()}{_people_note()}\n\n"
         "You also have some remembered facts and summaries about the user and past interactions.\n"
         "Use them when relevant, but do not hallucinate additional details.\n\n"
         "Memories:\n"
@@ -284,7 +384,8 @@ def new_history() -> History:
 # this order, so the decision arrives first and the reply can be spoken
 # while it is still streaming in.
 
-INTERACTIVE_TOOLS = ["SEE", "REMEMBER", "FORGET", "VOLUME", "CHECK_CODE", "TIME", "WEB_SEARCH"]
+INTERACTIVE_TOOLS = ["SEE", "REMEMBER", "FORGET", "VOLUME", "CHECK_CODE", "TIME", "WEB_SEARCH",
+                     "INTRODUCE", "FORGET_PERSON"]
 
 INTERACTIVE_SCHEMA = {
     "type": "json_schema",
@@ -333,7 +434,7 @@ def new_interactive_history() -> History:
              '"tool": null, "reply": "..."}')
     memories = load_long_term_memory() or "No prior memories."
     system_content = (
-        f"{_persona_text()}\n\n{rules}\n\n{_date_note()}\n\n"
+        f"{_persona_text()}\n\n{rules}\n\n{_date_note()}{_people_note()}\n\n"
         "You also have some remembered facts about the user and past interactions.\n"
         "Use them when relevant, but do not hallucinate additional details.\n\n"
         f"Memories:\n{memories}"
@@ -528,7 +629,7 @@ def update_long_term_memory_from_history(history: History, source: str = "conver
         facts.append(
             {
                 "id": f"auto_{int(time.time())}_{random.randint(1000, 9999)}",
-                "person_id": None,  # future use for facial recognition
+                "person_id": None,  # auto-extracted facts are general
                 "text": text,
                 "created": now_iso,
                 "importance": 4,    # auto-extracted: medium importance
@@ -536,9 +637,13 @@ def update_long_term_memory_from_history(history: History, source: str = "conver
             }
         )
 
-    # If too many facts, summarize/compress them
-    if len(facts) > MAX_MEMORY_ITEMS:
-        facts = _prune_and_summarize_memories(facts)
+    # If too many facts, summarize/compress them (facts about known people
+    # are kept as they are: the summary would lose who they're about)
+    known = _known_person_ids()
+    general = [f for f in facts if f.get("person_id") not in known]
+    if len(general) > MAX_MEMORY_ITEMS:
+        facts = ([f for f in facts if f.get("person_id") in known]
+                 + _prune_and_summarize_memories(general))
 
     data["facts"] = facts
 

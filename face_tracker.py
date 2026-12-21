@@ -12,6 +12,11 @@
 #    that are turned toward the camera anyway).
 # Either is a few milliseconds per check on a Pi 5.
 #
+# Face recognition (people.py decides who it is): for faces turned toward the
+# camera, a couple of times a second, SFace (OpenCV, models/, Apache 2.0,
+# ~10 MB) turns the face into 128 numbers, a "face fingerprint". Same person
+# -> similar numbers. Only those numbers are kept, in memory; no pictures.
+#
 # The main loop asks summary(t_start, t_end) for the time someone was speaking:
 # how many checks ran, what share of them saw a face, and where it was.
 #
@@ -19,8 +24,10 @@
 
 import threading
 import time
-from collections import deque
+from collections import deque, namedtuple
 from pathlib import Path
+
+import numpy as np
 
 try:
     import cv2
@@ -31,6 +38,12 @@ import addressee
 
 
 YUNET_MODEL = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
+SFACE_MODEL = Path(__file__).resolve().parent / "models" / "face_recognition_sface_2021dec_int8.onnx"
+
+# One face in one frame. cx, cy, w: centre and width as 0..1 fractions of
+# the picture. facing: turned toward the camera. emb: face fingerprint
+# (unit-length numpy vector) or None if not computed for this frame.
+Face = namedtuple("Face", "cx cy w facing emb")
 
 
 def _find_cascade():
@@ -70,6 +83,13 @@ class FaceTracker:
         self.yaw_max = float(self.cfg.get("facing_yaw_max", 0.3))
         self.enabled = False
         self._errors = 0
+        self.detect_lock = threading.Lock()   # the models aren't thread-safe
+        pcfg = (cfg or addressee.CFG).get("people", {})
+        self.recognizer = None
+        self.recognize_every = 1.0 / max(0.2, float(pcfg.get("recognize_fps", 2)))
+        self.min_recog_frac = float(pcfg.get("min_face_width_frac", 0.08))
+        self._last_recog = 0.0
+        self._want_people = bool(pcfg.get("enabled", True))
 
         if not self.cfg.get("enabled", True):
             print("[face] Face tracking turned off in addressee.toml.")
@@ -94,7 +114,17 @@ class FaceTracker:
             print("[face] No face detector available (needs OpenCV 4.8+, or the Haar "
                   "cascade from: sudo apt install opencv-data); face tracking off.")
             return
-        print(f"[face] Face tracking ready ({self.backend}).")
+        if self.backend == "yunet" and self._want_people:
+            if SFACE_MODEL.exists() and hasattr(cv2, "FaceRecognizerSF"):
+                try:
+                    self.recognizer = cv2.FaceRecognizerSF.create(str(SFACE_MODEL), "")
+                except Exception as e:
+                    print(f"[face] Face recognition model didn't load ({e}); "
+                          "recognition off.")
+            else:
+                print("[face] Face recognition model missing; recognition off.")
+        print(f"[face] Face tracking ready ({self.backend}"
+              f"{', with recognition' if self.recognizer else ''}).")
         self.enabled = True
         if self.get_frame is None:
             import vision_backend
@@ -117,16 +147,21 @@ class FaceTracker:
             self.history.clear()
 
     # --- detection ---------------------------------------------------------
-    def detect(self, frame) -> list:
+    def detect(self, frame, recognize: bool = False) -> list:
         """
-        Faces in one frame, biggest first, as (cx, cy, w, facing): centre and
-        width as 0..1 fractions of the picture, facing = turned toward camera.
+        Faces in one frame, biggest first, as Face tuples. With recognize=True
+        (and the recognition model loaded) faces turned toward the camera and
+        big enough also get a fingerprint.
         """
+        with self.detect_lock:
+            return self._detect(frame, recognize)
+
+    def _detect(self, frame, recognize: bool) -> list:
         h, w = frame.shape[:2]
+        if frame.ndim == 2:
+            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
         scale = self.width / float(w) if w > self.width else 1.0
         small = cv2.resize(frame, (int(w * scale), int(h * scale))) if scale < 1 else frame
-        if small.ndim == 2:
-            small = cv2.cvtColor(small, cv2.COLOR_GRAY2BGR)
         sh, sw = small.shape[:2]
         min_px = max(10, int(sw * self.min_w))
         found = []
@@ -142,21 +177,38 @@ class FaceTracker:
                 # 0.5 = nose midway between the eyes = facing the camera
                 pos = (nose - lo) / (hi - lo) if hi - lo > 1 else 0.0
                 facing = abs(pos - 0.5) <= self.yaw_max
-                found.append((x, y, bw, bh, facing))
+                found.append((x, y, bw, bh, facing, r))
         else:
             gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
             boxes = self.cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5,
                                                   minSize=(min_px, min_px))
-            found = [(x, y, bw, bh, True) for (x, y, bw, bh) in (boxes if len(boxes) else [])]
+            found = [(x, y, bw, bh, True, None) for (x, y, bw, bh) in (boxes if len(boxes) else [])]
         faces = []
-        for (x, y, bw, bh, facing) in found:
+        for (x, y, bw, bh, facing, row) in found:
             cx, cy, fw = (x + bw / 2) / sw, (y + bh / 2) / sh, bw / sw
             if any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in self.ignore):
                 continue
-            faces.append((round(float(cx), 3), round(float(cy), 3), round(float(fw), 3),
-                          bool(facing)))
-        faces.sort(key=lambda f: -f[2])
+            emb = None
+            if (recognize and facing and row is not None and self.recognizer is not None
+                    and fw >= self.min_recog_frac):
+                emb = self._embed(frame, row, scale)
+            faces.append(Face(round(float(cx), 3), round(float(cy), 3), round(float(fw), 3),
+                              bool(facing), emb))
+        faces.sort(key=lambda f: -f.w)
         return faces
+
+    def _embed(self, frame, row, scale: float):
+        """Face fingerprint from the full-size frame (sharper than the small one)."""
+        try:
+            full = np.array(row, dtype=np.float32).copy()
+            full[:14] /= scale
+            crop = self.recognizer.alignCrop(frame, full)
+            e = self.recognizer.feature(crop).flatten().astype(np.float32)
+            n = float(np.linalg.norm(e))
+            return e / n if n > 0 else None
+        except Exception as ex:
+            print(f"[face] Recognition failed: {ex}")
+            return None
 
     def _run(self) -> None:
         period = 1.0 / self.fps
@@ -166,7 +218,11 @@ class FaceTracker:
             try:
                 frame = self.get_frame()
                 if frame is not None:
-                    faces = self.detect(frame)
+                    recog = (self.recognizer is not None and
+                             t0 - self._last_recog >= self.recognize_every)
+                    if recog:
+                        self._last_recog = t0
+                    faces = self.detect(frame, recognize=recog)
                     with self.lock:
                         self.history.append((t0, faces))
                     self._errors = 0
@@ -206,6 +262,32 @@ class FaceTracker:
                 "any_face": bool(picks), "center": center,
                 "faces": max(len(f) for _, f in obs)}
 
+    def observations(self, t_start: float, t_end: float, pad: float = 0.4) -> list:
+        """Raw (time, [Face, ...]) entries for a time window (for people.py)."""
+        if not self.enabled or not self.active.is_set():
+            return []
+        with self.lock:
+            return [(t, f) for t, f in self.history if t_start - pad <= t <= t_end + pad]
+
+    def capture(self, seconds: float = 1.2, max_frames: int = 6) -> list:
+        """
+        Look right now (works even while tracking is paused, e.g. in classic
+        mode): fingerprints of the biggest face turned toward the camera, one
+        per frame, over about `seconds`. Returns [(time, Face), ...].
+        """
+        if not self.enabled or self.recognizer is None:
+            return []
+        out = []
+        end = time.time() + seconds
+        while time.time() < end and len(out) < max_frames:
+            frame = self.get_frame()
+            if frame is not None:
+                faces = [f for f in self.detect(frame, recognize=True) if f.emb is not None]
+                if faces:
+                    out.append((time.time(), faces[0]))
+            time.sleep(max(0.05, seconds / max_frames / 2))
+        return out
+
     def latest_center(self, max_age: float = 2.0):
         """(-1..1, -1..1) position of the biggest recent face, or None."""
         now = time.time()
@@ -233,5 +315,6 @@ if __name__ == "__main__":
             time.sleep(1)
             s = ft.summary(time.time() - 1, time.time(), pad=0)
             print(f"[face] {s}")
+            print("       (for who it is, try: python people.py watch)")
     except KeyboardInterrupt:
         pass

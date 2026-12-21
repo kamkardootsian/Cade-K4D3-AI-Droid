@@ -47,7 +47,7 @@ name_near = 0.4            # a likely mis-hearing of his name
 recent_reply = 0.35        # said within recent_reply_window_s of his last reply
 facing = 0.3               # a face toward the camera during the speech
 no_face_no_name = -0.15    # camera saw nobody facing it, and no name
-speaker = 0.0              # future speaker recognition (no effect yet)
+speaker = 0.0              # who spoke (face recognition): logged, no effect on the score
 
 [thresholds]
 # score < medium        -> low: no ChatGPT, kept in the overheard buffer
@@ -83,6 +83,33 @@ ignore_regions = []
 # The eye glances toward the face when "checking". Flip this if it looks the
 # wrong way.
 eye_mirror = false
+
+# ---------------------------------------------------------------------------
+# Face recognition: who Cade knows (files in people/, never uploaded).
+# Scores are how alike two face fingerprints are: the same person usually
+# scores 0.6-0.9, different people under 0.35. The addressee log shows the
+# scores, so these can be tuned for your room.
+[people]
+enabled = true
+recognize_fps = 2               # face fingerprints per second (faces turned toward him)
+min_face_width_frac = 0.08      # only recognise faces at least this wide
+match_threshold = 0.40          # at least this = recognised
+confident_threshold = 0.50      # at least this = confident
+very_confident = 0.65           # needed (with a very confident voice) to ask
+                                # "that sounded like X, but I see Y: who spoke?"
+learn_threshold = 0.60          # quietly save new angles of people above this
+max_samples = 20                # face samples kept per person
+# Asking strangers their name (interactive mode only)
+ask_name = true
+ask_min_face_frac = 0.12        # only ask faces at least this big (not the TV)
+ask_min_frames = 2              # seen clearly at least this many times while speaking
+ask_cooldown_s = 600            # don't ask the same face again within this
+disagree_cooldown_s = 300       # face/voice disagreement question at most this often
+# Voice recognition (step 2, not built yet): thresholds for voice matches
+voice_match_threshold = 0.5
+voice_confident_threshold = 0.6
+voice_very_confident = 0.75
+dir = "people"
 
 # ---------------------------------------------------------------------------
 [barge_in]

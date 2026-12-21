@@ -9,7 +9,7 @@ addressee.py
         recent    within N seconds of his last reply
         face      someone facing the camera while speaking
         no face   nobody facing the camera and no name -> lower
-        speaker   placeholder for speaker recognition (weight 0 for now)
+        speaker   who spoke (face recognition, people.py); logged, weight 0
 
     tier  low    -> no ChatGPT; text goes into the overheard buffer
           medium -> ChatGPT decides respond / check / ignore
@@ -65,6 +65,13 @@ DEFAULTS = {
     "face": {"enabled": True, "fps": 4, "detect_width": 320, "facing_min_frac": 0.4,
              "facing_yaw_max": 0.3, "min_face_width_frac": 0.07, "ignore_regions": [], "eye_mirror": False},
     "barge_in": {"interactive_requires_name": True},
+    "people": {"enabled": True, "recognize_fps": 2, "min_face_width_frac": 0.08,
+               "match_threshold": 0.40, "confident_threshold": 0.50, "very_confident": 0.65,
+               "learn_threshold": 0.60, "max_samples": 20, "ask_name": True,
+               "ask_min_face_frac": 0.12, "ask_min_frames": 2, "ask_cooldown_s": 600,
+               "disagree_cooldown_s": 300, "voice_match_threshold": 0.5,
+               "voice_confident_threshold": 0.6, "voice_very_confident": 0.75,
+               "dir": "people"},
     "log": {"path": "logs/addressee.jsonl", "max_mb": 5, "log_text": True},
 }
 
@@ -213,11 +220,18 @@ def sig_no_face_no_name(utt: Utterance, cfg: dict, name_kind, face_value):
 
 def sig_speaker(utt: Utterance, cfg: dict):
     """
-    Placeholder for speaker recognition. Return (who, contribution), e.g.
-    ("sean", cfg["weights"]["speaker"]) when utt.audio matches an enrolled
-    voice. Weight is 0 in addressee.toml until this is implemented.
+    Who spoke, from people.resolve_speaker() (face now, voice in step 2),
+    put in utt.extra["speaker"] by interactive_mode. Logged; its weight is 0
+    because knowing who spoke doesn't say whether they were talking to Cade.
     """
-    return None, 0.0
+    sp = utt.extra.get("speaker")
+    if not sp:
+        return None, 0.0
+    value = {k: sp.get(k) for k in ("name", "confidence", "source", "score",
+                                    "unknown_face", "ambiguous", "ask_who")}
+    value = {k: v for k, v in value.items() if v not in (None, False, [], "none")}
+    known = bool(sp.get("name")) and sp.get("confidence") == "high"
+    return (value or None), (cfg["weights"].get("speaker", 0.0) if known else 0.0)
 
 
 # name, recency, face, speaker: each (utt, cfg) -> (value, contribution)
@@ -274,8 +288,6 @@ def describe_signals(result: dict, utt: Utterance) -> str:
         lines.append("- Camera: a face was briefly visible, but mostly not facing you.")
     else:
         lines.append("- Camera: nobody was facing you.")
-    if s.get("speaker"):
-        lines.append(f"- Voice recognised as: {s['speaker']}.")
     lines.append(f"- Local score {result['score']:.2f} ({result['tier']}).")
     return "\n".join(lines)
 
@@ -360,6 +372,21 @@ def _face_tag(result: dict) -> str:
     return "nobody seen"
 
 
+def _who_tag(result: dict) -> str:
+    """Short 'who spoke' summary for the log line ('' when recognition is off)."""
+    sp = (result.get("signals") or {}).get("speaker")
+    if not isinstance(sp, dict):
+        return ""
+    if sp.get("ambiguous") and sp.get("source") != "face+voice":
+        return "who: " + " or ".join(sp["ambiguous"]) + "?"
+    if sp.get("name"):
+        score = f" {sp['score']:.2f}" if isinstance(sp.get("score"), (int, float)) else ""
+        return f"who: {sp['name']} ({sp.get('source')}{score}, {sp.get('confidence')})"
+    if sp.get("unknown_face"):
+        return "who: stranger"
+    return ""
+
+
 def log_utterance(mode: str, utt: Utterance, result: Optional[dict], decision: str,
                   cfg: dict = None, **extra) -> None:
     """One JSON line per utterance, plus a one-line summary in the main log."""
@@ -377,8 +404,10 @@ def log_utterance(mode: str, utt: Utterance, result: Optional[dict], decision: s
     rec.update({k: v for k, v in extra.items() if v is not None})
     contrib = " ".join(f"{k}{v:+.2f}" for k, v in (result or {}).get("contrib", {}).items())
     if result:
+        who = _who_tag(result)
         print(f"[addressee] {result['score']:.2f} {result['tier']:<6} [{contrib or '-'}] "
-              f"({_face_tag(result)}) -> {decision}: {utt.text!r}", flush=True)
+              f"({_face_tag(result)}{'; ' + who if who else ''}) -> {decision}: "
+              f"{utt.text!r}", flush=True)
     else:
         print(f"[addressee] {decision}: {utt.text!r}", flush=True)
     try:

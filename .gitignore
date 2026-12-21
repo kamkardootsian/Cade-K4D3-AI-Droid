@@ -8,3 +8,6 @@ cade_settings.json
 
 # Addressee log (contains overheard conversation)
 logs/
+
+# Face fingerprints of people Cade knows (biometric data: never upload)
+people/

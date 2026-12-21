@@ -44,6 +44,8 @@ from tts_backend import (speak, speak_cached, prewarm_cache, cached_pcm, SpeechS
 from eye_engine import DroidEye   # ?? add this
 import addressee
 import online_tools
+import people
+import ai_backend
  
  
 def get_internal_ip():
@@ -857,6 +859,36 @@ def apply_volume_action(args: Dict) -> str:
     return f"Volume changed from {old}% to {new}%."
 
 
+def _person_for_fact(person) -> str | None:
+    """REMEMBER's optional "person": a known name, or "me" for whoever is talking."""
+    if not person:
+        return None
+    p = str(person).strip().lower()
+    try:
+        if p in ("me", "speaker", "the speaker", "current", "user"):
+            return people.current_speaker_id("medium")
+        rec = people.db().by_name(p)
+        return rec["id"] if rec else None
+    except Exception:
+        return None
+
+
+def speaker_note(sp: dict | None) -> str | None:
+    """Host note for classic mode: who Cade is talking to, and what he knows about them."""
+    if not sp or not (sp.get("name") or sp.get("unknown_face") or sp.get("ambiguous")):
+        return None             # nobody clearly in view: nothing useful to say
+    lines = ["HOST NOTE (from the host software, not the user): face recognition.",
+             people.describe(sp)]
+    if sp.get("id"):
+        facts = ai_backend.person_facts(sp["id"])
+        if facts:
+            lines.append(f"What you remember about {sp['name']}:\n{facts}")
+    elif sp.get("unknown_face"):
+        lines.append("If it fits naturally, ask their name; when they tell you, save their "
+                     "face with ACTION:INTRODUCE {\"name\": \"...\"}.")
+    return "\n".join(lines)
+
+
 def handle_action(action: str | None,
                   args: Dict | None,
                   history,
@@ -878,6 +910,8 @@ def handle_action(action: str | None,
     - VOLUME: check or change Cade's speaking volume
     - TIME: the current time, checked against an internet time server
     - WEB_SEARCH: look something up online
+    - INTRODUCE: save the face of whoever is talking, under the name they gave
+    - FORGET_PERSON: delete someone's face file and what Cade knows about them
     """
     if not action:
         print("[handle_action] No ACTION provided, ignoring.")
@@ -1014,10 +1048,13 @@ def handle_action(action: str | None,
  
             new_fact = {
                 "id": fact_id,
+                "person_id": _person_for_fact(args.get("person")),
                 "text": fact_text,
                 "created": datetime.utcnow().isoformat(),
                 "importance": importance,
             }
+            if new_fact["person_id"]:
+                print(f"[REMEMBER] About {people.db().name(new_fact['person_id'])}.")
             facts.append(new_fact)
             data["facts"] = facts
  
@@ -1091,6 +1128,41 @@ def handle_action(action: str | None,
                 "Now respond to the user in CHAT mode."
             )
  
+    # -------- INTRODUCE --------
+    elif action_upper == "INTRODUCE":
+        name = str(args.get("name") or "").strip()
+        if eye:
+            eye.snapshot(then_look=False)   # shutter flash: "taking a look at you"
+        try:
+            tool_result = people.introduce(name)
+        except Exception as e:
+            print(f"[people] INTRODUCE failed: {e}")
+            tool_result = f"Saving the face failed ({e})."
+        followup_prompt = (
+            "You previously requested ACTION:INTRODUCE.\n"
+            f"Result: {tool_result}\n\n"
+            f"The user originally said: {user_text}\n\n"
+            "Now respond to the user in CHAT mode, in one short sentence."
+        )
+
+    # -------- FORGET_PERSON --------
+    elif action_upper == "FORGET_PERSON":
+        try:
+            pid, tool_result = people.forget_person(str(args.get("name") or ""))
+            if pid:
+                n = ai_backend.forget_person_facts(pid)
+                if n:
+                    tool_result += f" Also forgot {n} thing(s) I remembered about them."
+        except Exception as e:
+            print(f"[people] FORGET_PERSON failed: {e}")
+            tool_result = f"Deleting failed ({e})."
+        followup_prompt = (
+            "You previously requested ACTION:FORGET_PERSON.\n"
+            f"Result: {tool_result}\n\n"
+            f"The user originally said: {user_text}\n\n"
+            "Now respond to the user in CHAT mode, in one short sentence."
+        )
+
     # -------- UNKNOWN ACTION --------
     else:
         fallback = (
@@ -1179,6 +1251,11 @@ def cade_loop() -> None:
         try:
             from face_tracker import FaceTracker
             tracker = FaceTracker()
+            people.TRACKER = tracker
+            if people.enabled():
+                d = people.db()
+                names = ", ".join(sorted(d.name(p) for p in d.ids())) or "nobody yet"
+                print(f"[people] Face recognition on. Known: {names}.")
         except Exception as e:
             print(f"[face] Face tracking unavailable: {e}")
 
@@ -1324,6 +1401,31 @@ def run_classic(eye, utterance: str, greet: bool = True) -> str:
     print(f"[wake] Wake word detected. Initial command after strip: {command!r}")
  
     history = new_history()
+
+    # Face recognition: a quick look at who said "Hey K4" (in the background,
+    # so it never delays the reply by more than a moment)
+    who = {"sp": None, "thread": None}
+    if people.enabled():
+        def _identify():
+            try:
+                who["sp"] = people.identify_now()
+            except Exception as e:
+                print(f"[people] Couldn't check who is there: {e}")
+        who["thread"] = threading.Thread(target=_identify, daemon=True)
+        who["thread"].start()
+
+    def add_speaker_note(wait: float) -> None:
+        t = who["thread"]
+        if t is None:
+            return
+        t.join(wait)
+        if t.is_alive():
+            return              # not finished yet: try again next turn
+        who["thread"] = None
+        note = speaker_note(who["sp"])
+        if note:
+            print(f"[people] Talking to: {people.tag(who['sp'])}")
+            history.append({"role": "system", "content": note})
  
     if eye:
         eye.listening()
@@ -1333,6 +1435,7 @@ def run_classic(eye, utterance: str, greet: bool = True) -> str:
     if command:
         if eye:
             eye.thinking()
+        add_speaker_note(0.8)
         next_utterance = stream_reply_and_speak(history, command, eye)
     elif greet:
         # No explicit command after wake word (cached -> instant)
@@ -1431,6 +1534,7 @@ def run_classic(eye, utterance: str, greet: bool = True) -> str:
  
         if eye:
             eye.thinking()
+        add_speaker_note(0.8)
  
         # Stream reply -> speech in real time (returns text if interrupted)
         next_utterance = stream_reply_and_speak(history, user_utterance, eye)
