@@ -378,6 +378,25 @@ still works, just without the face signal. To check the camera sees you:
 **Later: speaker recognition.** `addressee.py` has a `sig_speaker` slot
 (weight 0) that gets each utterance's audio, ready for a voice-ID model.
 
+## Time and web search
+
+- **Time**: ask "what time is it?" or "what's the date?". Cade reads the Pi's
+  clock and checks it against an internet time server (`pool.ntp.org`), and
+  says so if the clock is off.
+- **Web search**: ask about anything current ("who won last night?", "any
+  news about...", "what's the weather?"). He says "Let me check online.",
+  searches with OpenAI's built-in web search (same model as his brain), and
+  answers from the results. Each search costs a little extra on your OpenAI
+  account (on top of the normal tokens) and usually takes a few seconds.
+- He's also told today's date at the start of each conversation.
+- Optional settings in `.env`:
+  - `CADE_CITY`, `CADE_REGION`, `CADE_COUNTRY` (2-letter code, e.g. `US`):
+    rough location, so "weather today" means your weather. The time zone is
+    taken from the Pi.
+  - `CADE_SEARCH_MODEL`: a different model for searching.
+  - `CADE_TIME_SERVER`: a different time server.
+- To test on the Pi: `venv/bin/python online_tools.py "latest tech news"`.
+
 ## Volume control
 
 Ask Cade "how loud are you?", "turn it down a bit", "louder", "set your volume

@@ -43,6 +43,7 @@ from tts_backend import (speak, speak_cached, prewarm_cache, cached_pcm, SpeechS
                          get_volume, set_volume, VOLUME_MIN, VOLUME_MAX)
 from eye_engine import DroidEye   # ?? add this
 import addressee
+import online_tools
  
  
 def get_internal_ip():
@@ -230,6 +231,7 @@ def get_streamed_reply(history, user_text: str) -> str:
 WAKE_REPLY = "I'm here. What can I do for you?"
 STANDBY_REPLY = "Okay, going into standby mode."
 JA_MODE_REPLY = "Okay, I will listen in Japanese now."
+SEARCH_REPLY = "Let me check online."
 FREEZE_REPLY = "Freezing all functions."
 UNFREEZE_REPLY = "Functions restored."
 EN_MODE_REPLY = "英語モードにします。"
@@ -874,6 +876,8 @@ def handle_action(action: str | None,
     - REMEMBER: store a factual memory in memory/long_term.json
     - FORGET: delete a factual memory from memory/long_term.json
     - VOLUME: check or change Cade's speaking volume
+    - TIME: the current time, checked against an internet time server
+    - WEB_SEARCH: look something up online
     """
     if not action:
         print("[handle_action] No ACTION provided, ignoring.")
@@ -939,6 +943,41 @@ def handle_action(action: str | None,
             f"The user originally said: {user_text}\n\n"
             "Now respond to the user in CHAT mode in one short sentence "
             "(you are already speaking at the new volume)."
+        )
+
+    # -------- TIME --------
+    elif action_upper == "TIME":
+        try:
+            tool_result = online_tools.check_time()
+        except Exception as e:
+            tool_result = f"[TIME] Error checking the time: {e}"
+        followup_prompt = (
+            "You previously requested ACTION:TIME.\n"
+            f"Result: {tool_result}\n\n"
+            f"The user originally said: {user_text}\n\n"
+            "Now respond to the user in CHAT mode, briefly (say the time the way "
+            "people speak it, e.g. 'ten past seven')."
+        )
+
+    # -------- WEB_SEARCH --------
+    elif action_upper == "WEB_SEARCH":
+        query = str(args.get("query") or user_text).strip()
+        if eye:
+            eye.thinking()
+        speak_cached(SEARCH_REPLY)
+        try:
+            tool_result = online_tools.web_search(query)
+        except Exception as e:
+            print(f"[search] {e}")
+            tool_result = f"[WEB_SEARCH] The search failed ({e})."
+        followup_prompt = (
+            "You previously requested ACTION:WEB_SEARCH.\n"
+            f"Search query: {query}\n"
+            f"Search results (from the web, as of {online_tools.describe_now()}):\n"
+            f"{tool_result}\n\n"
+            f"The user originally said: {user_text}\n\n"
+            "Now respond to the user in CHAT mode, briefly, based on these results. "
+            "If the search failed or found nothing, say so plainly."
         )
 
     # -------- REMEMBER --------
@@ -1147,7 +1186,7 @@ def cade_loop() -> None:
     threading.Thread(
         target=prewarm_cache,
         args=([WAKE_REPLY, STANDBY_REPLY, JA_MODE_REPLY, EN_MODE_REPLY,
-               "One moment, let me look.", FREEZE_REPLY, UNFREEZE_REPLY]
+               "One moment, let me look.", FREEZE_REPLY, UNFREEZE_REPLY, SEARCH_REPLY]
               + interactive_mode.CACHED_PHRASES + ALL_FILLERS,),
         daemon=True,
     ).start()

@@ -233,6 +233,17 @@ def _memory_as_bullets(memories: List[MemoryItem]) -> str:
 
 # ---------- HISTORY CONSTRUCTION ----------
 
+def _date_note() -> str:
+    try:
+        import online_tools
+        now = online_tools.describe_now()
+    except Exception:
+        now = datetime.now().strftime("%A %d %B %Y")
+    return (f"This conversation started on {now} (Pi clock). Your own knowledge "
+            "stops at your training date: for anything recent or time-sensitive, "
+            "use WEB_SEARCH; for the exact current time, use TIME.")
+
+
 def new_history() -> History:
     """
     Create a fresh history for a new ACTIVE session.
@@ -252,7 +263,7 @@ def new_history() -> History:
         combined_memory = "No prior memories."
 
     system_content = (
-        f"{base_prompt}\n\n"
+        f"{base_prompt}\n\n{_date_note()}\n\n"
         "You also have some remembered facts and summaries about the user and past interactions.\n"
         "Use them when relevant, but do not hallucinate additional details.\n\n"
         "Memories:\n"
@@ -273,7 +284,7 @@ def new_history() -> History:
 # this order, so the decision arrives first and the reply can be spoken
 # while it is still streaming in.
 
-INTERACTIVE_TOOLS = ["SEE", "REMEMBER", "FORGET", "VOLUME", "CHECK_CODE"]
+INTERACTIVE_TOOLS = ["SEE", "REMEMBER", "FORGET", "VOLUME", "CHECK_CODE", "TIME", "WEB_SEARCH"]
 
 INTERACTIVE_SCHEMA = {
     "type": "json_schema",
@@ -322,7 +333,7 @@ def new_interactive_history() -> History:
              '"tool": null, "reply": "..."}')
     memories = load_long_term_memory() or "No prior memories."
     system_content = (
-        f"{_persona_text()}\n\n{rules}\n\n"
+        f"{_persona_text()}\n\n{rules}\n\n{_date_note()}\n\n"
         "You also have some remembered facts about the user and past interactions.\n"
         "Use them when relevant, but do not hallucinate additional details.\n\n"
         f"Memories:\n{memories}"

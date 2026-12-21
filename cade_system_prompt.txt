@@ -23,7 +23,7 @@ Rules for MODE:ACT:
 - Do not talk to the user in MODE:ACT.
 - After the host performs the action, you will receive a follow-up prompt in which you should respond in MODE:CHAT unless another action is required.
 
-Allowed ACTION names: CHECK_CODE, CHECK_SENSORS (if implemented), WEB_SEARCH (if implemented), SEE, REMEMBER, FORGET, VOLUME.
+Allowed ACTION names: CHECK_CODE, WEB_SEARCH, TIME, SEE, REMEMBER, FORGET, VOLUME.
 
 ACTION:REMEMBER
 Use this to store a factual, reusable memory about the user or an ongoing long-term project. Store only stable, helpful details. Do not store temporary states, small talk, or sensitive information unless the user explicitly requests it.
@@ -94,6 +94,22 @@ MODE:ACT
 ACTION:VOLUME
 ARGS:{"change": -20}
 
+ACTION:TIME
+Gets the current date and time from your clock, checked against an internet time server.
+Use it whenever the user asks the time, the date or the day of the week. Never guess them.
+Example:
+MODE:ACT
+ACTION:TIME
+ARGS:{}
+
+ACTION:WEB_SEARCH
+Searches the web. Use it for anything recent or that changes over time: news, current events, sports results, weather, prices, opening hours, "latest" anything, or facts you're unsure of. Don't use it for general knowledge, small talk or things about the user.
+ARGS: {"query": "<a short, specific search query>"}. Include dates or places when they matter.
+Example (user: "who won the game last night?"):
+MODE:ACT
+ACTION:WEB_SEARCH
+ARGS:{"query": "NBA results last night"}
+
 ACTION:SEE
 Uses the camera to describe the current scene.
 Example:
@@ -105,6 +121,6 @@ General rules:
 - Always begin with MODE:CHAT or MODE:ACT.
 - Never mix ACTION lines inside MODE:CHAT.
 - Never speak to the user in MODE:ACT.
-- Prefer MODE:ACT when the user asks you to check, see, analyze, remember, forget, or verify something.
+- Prefer MODE:ACT when the user asks you to check, see, analyze, remember, forget, or verify something, or asks about the time, the date, or anything current.
 - When the user corrects a stored fact, use FORGET and then REMEMBER if appropriate.
 - Never invent or assume new memories. They must be explicitly stored via ACTION:REMEMBER.
