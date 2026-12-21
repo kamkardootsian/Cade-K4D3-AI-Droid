@@ -44,6 +44,8 @@ JA_SWITCH = ["japanese mode", "switch to japanese", "japanese please",
              "日本語モード", "日本語で聞いて", "日本語でお願い"]
 
 LISTEN_THROUGH_MAX_S = 6.0   # longest interruption recorded while Cade talks
+OVERLAP_START_S = 2.5        # speech starting this close to the end of his reply
+                             # counts as the next thing said to him
 
 
 # ---------------------------------------------------------------------------
@@ -353,11 +355,19 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
                     continue
                 cade_text = " ".join(pieces)
                 if st["done"].is_set():
-                    # Cade finished while they were still talking: hand it to
-                    # the main loop as the next utterance (unless it's echo).
-                    if text.strip() and not cb._looks_like_echo(text, cade_text):
-                        st["overlap"] = (text, mon.triggered_at or time.time(),
-                                         mon.speech_end or time.time(), audio)
+                    # Cade finished while this was being transcribed. If they
+                    # started talking near the end of his reply, it's probably
+                    # an answer to it: hand it to the main loop as the next
+                    # utterance. If it started well before (and has no name),
+                    # it was said over him: his own echo, noise, or someone
+                    # else, so the usual listen-through rule applies.
+                    started = mon.triggered_at or time.time()
+                    near_end = started >= st.get("done_at", time.time()) - OVERLAP_START_S
+                    if (text.strip() and not cb._looks_like_echo(text, cade_text)
+                            and (near_end or wants_to_interrupt(text, cade_text))):
+                        st["overlap"] = (text, started, mon.speech_end or time.time(), audio)
+                    else:
+                        print(f"[listen-through] Heard {text!r} over my reply; not for me.")
                     return
                 if wants_to_interrupt(text, cade_text):
                     print(f"[listen-through] {text!r} is for me: stopping.")
@@ -413,6 +423,7 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
         if sp is None:
             return None
         sp.finish()
+        st["done_at"] = time.time()
         with speech_lock:
             st["done"].set()
             monitors = list(st["monitors"])
@@ -458,6 +469,13 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
             if stopped_by_user():
                 interrupted = st["barge_text"] or ""
                 break
+    except Exception:
+        # Model unreachable mid-turn: stop any filler/speech and the barge-in
+        # listeners before giving up, so nothing keeps running after the turn
+        if st["speech"] is not None:
+            st["speech"].stop()
+            finish()
+        raise
     finally:
         try:
             gen.close()
@@ -779,10 +797,15 @@ class Session:
             out = run_turn(self.history, tagged, context, self.eye, gate=self._gate(face),
                            original_user_text=text, gen_factory=self.gen_factory)
         except Exception as e:
-            print(f"[interactive] Model call failed: {e}")
-            self._log(utt, result, "error", error=str(e))
+            print(f"[interactive] Model call failed: {type(e).__name__}: {e}")
+            self._log(utt, result, "error", error=f"{type(e).__name__}: {e}")
             if self.history and self.history[-1].get("role") == "user":
                 self.history.pop()
+            if tier == "high":          # clearly talking to him: say so
+                if self.eye:
+                    self.eye.speaking()
+                self.speak_cached(cb.CONNECTION_REPLY)
+                self._said()
             return None
 
         action = out["action"]

@@ -48,9 +48,17 @@ TARGET_MEMORY_ITEMS = 40    # after pruning/summarizing, aim for about this many
 # ---------- OPENAI CLIENT ----------
 
 # Uses OPENAI_API_KEY from environment.
+# Without a timeout, a request on a dropped wifi connection can hang for 10
+# minutes (the library default). Background calls (memory, vision) get a
+# minute; live replies are streamed, and give up if no data arrives for
+# CADE_LLM_TIMEOUT seconds (one quick retry), so Cade can say so instead of
+# freezing.
 client = OpenAI(
     api_key=os.environ.get("OPENAI_API_KEY"),
+    timeout=60.0,
 )
+STREAM_TIMEOUT = float(os.environ.get("CADE_LLM_TIMEOUT", "12"))   # seconds
+_stream_client = client.with_options(max_retries=1)
 
 
 # ---------- CHAT CALLS ----------
@@ -69,11 +77,15 @@ def chat_create(**kwargs):
     kwargs.setdefault("model", model)
     if REASONING_EFFORT and str(model).startswith(("gpt-5", "o")):
         kwargs.setdefault("reasoning_effort", REASONING_EFFORT)
+    api = client
+    if kwargs.get("stream"):
+        kwargs.setdefault("timeout", STREAM_TIMEOUT)
+        api = _stream_client
     for _ in range(4):
         for name in _UNSUPPORTED.get(model, ()):
             kwargs.pop(name, None)
         try:
-            return client.chat.completions.create(**kwargs)
+            return api.chat.completions.create(**kwargs)
         except Exception as e:
             msg = str(e).lower()
             status = getattr(e, "status_code", None)
@@ -90,7 +102,7 @@ def chat_create(**kwargs):
                 raise
             print(f"[llm] {model} doesn't accept {', '.join(bad)}; leaving it out.")
             _UNSUPPORTED.setdefault(model, set()).update(bad)
-    return client.chat.completions.create(**kwargs)
+    return api.chat.completions.create(**kwargs)
 
 
 # ---------- TYPES ----------

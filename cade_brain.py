@@ -481,6 +481,23 @@ def warm_connections() -> None:
     threading.Thread(target=_go, daemon=True).start()
 
 
+CONNECTION_REPLY = "Sorry, I lost my connection for a moment."
+
+
+class LLMUnavailable(Exception):
+    """The model couldn't be reached (timeout, dropped connection, server error)."""
+
+
+def _guard_stream(gen):
+    """Pass tokens through; turn any request failure into LLMUnavailable."""
+    try:
+        yield from gen
+    except GeneratorExit:
+        raise
+    except Exception as e:
+        raise LLMUnavailable(f"{type(e).__name__}: {e}") from e
+
+
 def stream_reply_and_speak(history, user_text: str, eye=None,
                            original_user_text: str | None = None) -> str | None:
     """
@@ -604,40 +621,52 @@ def stream_reply_and_speak(history, user_text: str, eye=None,
 
     gen = generate_response_streaming(history, user_text)
     first_token = True
-    for token in gen:
-        if st["speech"].stopped:
-            said = check_stopped()
-            if said is not None:
-                return interrupted(said)
-        if first_token:
-            first_token = False
-            st["first_token_at"] = time.time()
-            print(f"[llm] First token after {time.time() - t0:.2f}s")
-        raw += token
+    try:
+        for token in _guard_stream(gen):
+            if st["speech"].stopped:
+                said = check_stopped()
+                if said is not None:
+                    return interrupted(said)
+            if first_token:
+                first_token = False
+                st["first_token_at"] = time.time()
+                print(f"[llm] First token after {time.time() - t0:.2f}s")
+            raw += token
 
-        if mode is None:
-            pending += token
-            head = pending.lstrip()
-            upper = head.upper()
-            if upper.startswith("MODE:"):
-                if "\n" not in head:
-                    continue  # wait for the full header line
-                header, rest = head.split("\n", 1)
-                mode = "ACT" if header.upper().startswith("MODE:ACT") else "CHAT"
-                pending = rest
-            elif len(head) >= 5 or (head and not "MODE:".startswith(upper[:5])):
-                mode = "CHAT"   # model skipped the header; treat as chat
-            else:
-                continue
+            if mode is None:
+                pending += token
+                head = pending.lstrip()
+                upper = head.upper()
+                if upper.startswith("MODE:"):
+                    if "\n" not in head:
+                        continue  # wait for the full header line
+                    header, rest = head.split("\n", 1)
+                    mode = "ACT" if header.upper().startswith("MODE:ACT") else "CHAT"
+                    pending = rest
+                elif len(head) >= 5 or (head and not "MODE:".startswith(upper[:5])):
+                    mode = "CHAT"   # model skipped the header; treat as chat
+                else:
+                    continue
+                if mode == "CHAT":
+                    token = pending
+                    pending = ""
+                else:
+                    continue
+
             if mode == "CHAT":
-                token = pending
-                pending = ""
-            else:
-                continue
-
-        if mode == "CHAT":
-            for piece in chunker.feed(token):
-                say(piece)
+                for piece in chunker.feed(token):
+                    say(piece)
+    except LLMUnavailable as e:
+        print(f"[llm] Request failed: {e}")
+        st["speech"].stop()             # drop any filler
+        if st["monitor"]:
+            st["monitor"].stop()
+        if history and history[-1].get("role") == "user":
+            history.pop()
+        if eye:
+            eye.speaking()
+        speak_cached(CONNECTION_REPLY)
+        return None
 
     print(f"[llm] Reply complete after {time.time() - t0:.2f}s")
 
@@ -1263,7 +1292,8 @@ def cade_loop() -> None:
     threading.Thread(
         target=prewarm_cache,
         args=([WAKE_REPLY, STANDBY_REPLY, JA_MODE_REPLY, EN_MODE_REPLY,
-               "One moment, let me look.", FREEZE_REPLY, UNFREEZE_REPLY, SEARCH_REPLY]
+               "One moment, let me look.", FREEZE_REPLY, UNFREEZE_REPLY, SEARCH_REPLY,
+               CONNECTION_REPLY]
               + interactive_mode.CACHED_PHRASES + ALL_FILLERS,),
         daemon=True,
     ).start()
