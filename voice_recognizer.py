@@ -53,7 +53,8 @@ LAST_TURN = {"speech_start": None, "speech_end": None, "record_stop": None, "stt
 # (kept for addressee scoring / future speaker recognition)
 LAST_AUDIO = None
 PRE_ROLL = 0.3             # seconds of audio kept from *before* speech starts, so the first syllable isn't clipped
-MAX_RECORD_TIME = 15.0     # safety upper bound in seconds
+MAX_RECORD_TIME = 15.0     # longest single utterance, counted from when speech starts
+MAX_WAIT_TIME = 60.0       # reopen the mic after this long with nobody talking
 # ----------------------------
 
 print("[voice_recognizer] Loading Whisper model...")
@@ -184,6 +185,7 @@ def _record_until_silence(transcribe_fn=None):
     - start when sound passes SILENCE_THRESHOLD
     - pause after TRAILING_SILENCE seconds of low input (transcription starts)
     - stop for good after CONTINUE_WINDOW of silence, or MAX_RECORD_TIME
+      of speech (counted from when you started talking)
     Returns (audio_16k, transcript). transcript is None unless transcribe_fn
     was given (it runs in the background during the pause).
     """
@@ -224,8 +226,13 @@ def _record_until_silence(transcribe_fn=None):
     try:
         with stream:
             while True:
-                if time.time() - start_time > MAX_RECORD_TIME:
-                    print("[record] Hit MAX_RECORD_TIME, stopping.")
+                # The limit counts from when you started talking, so
+                # speaking late in a quiet spell doesn't get you cut off.
+                if speech_started:
+                    if time.time() - speech_t0 > MAX_RECORD_TIME:
+                        print("[record] Hit MAX_RECORD_TIME, stopping.")
+                        break
+                elif time.time() - start_time > MAX_WAIT_TIME:
                     break
 
                 block, overflowed = stream.read(block_size)
@@ -239,7 +246,7 @@ def _record_until_silence(transcribe_fn=None):
                 if not speech_started:
                     if level > SILENCE_THRESHOLD:
                         speech_started = True
-                        last_voice_time = time.time()
+                        last_voice_time = speech_t0 = time.time()
                         LAST_TURN["speech_start"] = last_voice_time
                         print("[record] Speech detected, recording...")
                         if on_speech_start:

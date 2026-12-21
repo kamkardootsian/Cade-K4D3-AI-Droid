@@ -348,6 +348,18 @@ def _log_path(cfg: dict) -> Path:
     return p if p.is_absolute() else ROOT / p
 
 
+def _face_tag(result: dict) -> str:
+    """Short camera summary for the log line."""
+    f = (result.get("signals") or {}).get("face") or {}
+    if not f.get("available"):
+        return "camera: no info"
+    if f.get("facing"):
+        return f"facing {f.get('facing_frac', 0):.0%}"
+    if f.get("any_face"):
+        return f"face seen, turned away ({f.get('facing_frac', 0):.0%} facing)"
+    return "nobody seen"
+
+
 def log_utterance(mode: str, utt: Utterance, result: Optional[dict], decision: str,
                   cfg: dict = None, **extra) -> None:
     """One JSON line per utterance, plus a one-line summary in the main log."""
@@ -366,7 +378,7 @@ def log_utterance(mode: str, utt: Utterance, result: Optional[dict], decision: s
     contrib = " ".join(f"{k}{v:+.2f}" for k, v in (result or {}).get("contrib", {}).items())
     if result:
         print(f"[addressee] {result['score']:.2f} {result['tier']:<6} [{contrib or '-'}] "
-              f"-> {decision}: {utt.text!r}", flush=True)
+              f"({_face_tag(result)}) -> {decision}: {utt.text!r}", flush=True)
     else:
         print(f"[addressee] {decision}: {utt.text!r}", flush=True)
     try:

@@ -319,9 +319,10 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
     parser = JsonTurnParser()
     chunker = cb.SentenceChunker()
     pieces: List[str] = []
-    st = {"speech": None, "monitor": None, "barge_text": None, "overlap": None,
-          "done": threading.Event(), "watcher": None, "first_token_at": None,
+    st = {"speech": None, "monitors": [], "barge_text": None, "overlap": None,
+          "done": threading.Event(), "watchers": [], "first_token_at": None,
           "streams": [], "eye_hold": False}
+    speech_lock = threading.Lock()
     out = {"action": None, "spoke": False, "reply": "", "tool": None,
            "interrupted": None, "overlap": None, "first_token": None}
     decided = None      # None until the action is known; then True/False
@@ -334,7 +335,10 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
             while not st["done"].is_set() and not sp.stopped:
                 mon = BargeInMonitor(sp.playback_level, on_trigger=None)
                 mon.max_record_s = LISTEN_THROUGH_MAX_S
-                st["monitor"] = mon
+                with speech_lock:
+                    if st["done"].is_set():
+                        return          # speech finished meanwhile: don't re-arm
+                    st["monitors"].append(mon)
                 mon.start()
                 audio = mon.wait_for_utterance()
                 if audio is None or not getattr(audio, "size", 0):
@@ -363,19 +367,22 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
                     return
                 print(f"[listen-through] Heard {text!r} while talking; not for me, carrying on.")
 
-        st["watcher"] = threading.Thread(target=watch, daemon=True)
-        st["watcher"].start()
+        w = threading.Thread(target=watch, daemon=True)
+        st["watchers"].append(w)
+        w.start()
 
     def speech():
-        if st["speech"] is None:
-            def on_first_audio():
-                if eye and not st["eye_hold"]:
-                    eye.speaking()
-                start_listen_through(sp)
-            sp = cb.SpeechStream(on_first_audio=on_first_audio)
-            st["speech"] = sp
-            st["streams"].append(sp)
-        return st["speech"]
+        """The one SpeechStream for this turn (created on first use, thread-safe)."""
+        with speech_lock:
+            if st["speech"] is None:
+                def on_first_audio():
+                    if eye and not st["eye_hold"]:
+                        eye.speaking()
+                    start_listen_through(sp)
+                sp = cb.SpeechStream(on_first_audio=on_first_audio)
+                st["speech"] = sp
+                st["streams"].append(sp)
+            return st["speech"]
 
     def say(piece: str):
         pieces.append(piece)
@@ -403,12 +410,12 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
         if sp is None:
             return None
         sp.finish()
-        st["done"].set()
-        mon = st["monitor"]
-        if mon is not None:
+        with speech_lock:
+            st["done"].set()
+            monitors = list(st["monitors"])
+        for mon in monitors:        # stop listening for interruptions
             mon.stop()
-        w = st["watcher"]
-        if w is not None:
+        for w in list(st["watchers"]):
             w.join(timeout=LISTEN_THROUGH_MAX_S + 5)
         return st["barge_text"]
 
@@ -439,6 +446,7 @@ def run_turn(history, user_text: str, context: dict | None, eye=None, gate=None,
                     st["eye_hold"] = action == "check"
                     if eye and action == "respond":
                         eye.thinking()
+                    speech()        # create it here, before the filler thread could
                     if cb.FILLER_ENABLED and action == "respond":
                         threading.Thread(target=filler_timer, daemon=True).start()
             if decided and text:
