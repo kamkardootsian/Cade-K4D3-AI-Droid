@@ -211,3 +211,47 @@ def describe_scene(device_index: int = CAMERA_INDEX, on_capture=None) -> str:
         description = str(content).strip()
 
     return description
+
+
+PERSON_PROMPT = (
+    "You are the vision module for a small droid named Cade, who is saving a note "
+    "about a friend's appearance so he can describe or recognise them later. "
+    "Look at this photo of one person and answer in exactly two lines:\n"
+    "Looks: <one short sentence, under 25 words, about lasting features a friend "
+    "would mention: hair colour, length and style, facial hair, glasses, and any "
+    "very distinctive visible feature>\n"
+    "Wearing: <a few words about what they're wearing right now>\n"
+    "Describe only what is plainly visible, kindly and neutrally. Do not guess "
+    "ethnicity, religion, health, age beyond 'child/teen/adult/older adult', or "
+    "anything else that isn't visible, and don't comment on attractiveness or "
+    "body size. If the photo is too dark or blurry, write 'Looks: unclear'."
+)
+
+
+def describe_person(jpeg: bytes) -> dict:
+    """
+    Short appearance note for one person from a head-and-shoulders photo.
+    Returns {"looks": str, "wearing": str} ("" for anything not given).
+    """
+    import ai_backend
+    b64 = base64.b64encode(jpeg).decode("utf-8")
+    resp = ai_backend.chat_create(
+        model=ai_backend.VISION_MODEL,
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": PERSON_PROMPT},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}",
+                                                "detail": "low"}},
+        ]}],
+    )
+    text = resp.choices[0].message.content or ""
+    if isinstance(text, list):
+        text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
+    out = {"looks": "", "wearing": ""}
+    for line in str(text).splitlines():
+        key, _, val = line.partition(":")
+        key = key.strip().lower()
+        if key in out and val.strip():
+            out[key] = val.strip()
+    if out["looks"].lower().startswith("unclear"):
+        out["looks"] = ""
+    return out

@@ -288,6 +288,37 @@ class FaceTracker:
             time.sleep(max(0.05, seconds / max_frames / 2))
         return out
 
+    def capture_crop(self, seconds: float = 1.0, max_frames: int = 3):
+        """
+        Head-and-shoulders picture (JPEG bytes) of the biggest face turned
+        toward the camera, and that face (with its fingerprint), from the
+        best of a few frames. Only this crop is ever sent anywhere, never the
+        whole room. -> (jpeg, Face) or (None, None)
+        """
+        if not self.enabled or self.recognizer is None:
+            return None, None
+        best = None
+        end = time.time() + seconds
+        n = 0
+        while time.time() < end and n < max_frames:
+            frame = self.get_frame()
+            if frame is not None:
+                faces = [f for f in self.detect(frame, recognize=True) if f.emb is not None]
+                if faces:
+                    n += 1
+                    if best is None or faces[0].w > best[1].w:
+                        best = (frame, faces[0])
+            time.sleep(0.1)
+        if best is None:
+            return None, None
+        frame, f = best
+        h, w = frame.shape[:2]
+        fw, cx, cy = f.w * w, f.cx * w, f.cy * h
+        x0, x1 = int(max(0, cx - 1.6 * fw)), int(min(w, cx + 1.6 * fw))
+        y0, y1 = int(max(0, cy - 1.4 * fw)), int(min(h, cy + 2.4 * fw))
+        ok, buf = cv2.imencode(".jpg", frame[y0:y1, x0:x1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return (buf.tobytes() if ok else None), f
+
     def latest_center(self, max_age: float = 2.0):
         """(-1..1, -1..1) position of the biggest recent face, or None."""
         now = time.time()

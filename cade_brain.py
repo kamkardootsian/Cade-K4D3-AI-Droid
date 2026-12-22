@@ -941,6 +941,7 @@ def handle_action(action: str | None,
     - WEB_SEARCH: look something up online
     - INTRODUCE: save the face of whoever is talking, under the name they gave
     - FORGET_PERSON: delete someone's face file and what Cade knows about them
+    - DESCRIBE_PERSON: what someone Cade knows looks like (fresh look if they're here)
     """
     if not action:
         print("[handle_action] No ACTION provided, ignoring.")
@@ -1172,6 +1173,39 @@ def handle_action(action: str | None,
             f"Result: {tool_result}\n\n"
             f"The user originally said: {user_text}\n\n"
             "Now respond to the user in CHAT mode, in one short sentence."
+        )
+
+    # -------- DESCRIBE_PERSON --------
+    elif action_upper == "DESCRIBE_PERSON":
+        name = str(args.get("name") or "me").strip()
+        me = name.lower() in ("me", "myself", "speaker", "the speaker", "user")
+        pid = _person_for_fact(name)
+        if not pid:
+            tool_result = ("I'm not sure who is talking, so I can't describe them." if me
+                           else f"I don't know anyone called {name}.")
+        else:
+            who = people.db().name(pid)
+            desc = None
+            # In front of the camera right now: take a fresh look
+            if (me or people.current_speaker_id() == pid) and people.enabled() \
+                    and addressee.CFG["people"].get("describe_people", True):
+                if eye:
+                    eye.snapshot(then_look=False)
+                speak_cached("One moment, let me look.")
+                try:
+                    desc = people.describe_now(pid)
+                except Exception as e:
+                    print(f"[people] DESCRIBE_PERSON failed: {e}")
+            desc = desc or people.appearance_text(pid)
+            tool_result = (f"Appearance note for {who}: {desc}" if desc else
+                           f"I don't have a description of {who} yet; they need to face my "
+                           "camera for a moment.")
+        followup_prompt = (
+            "You previously requested ACTION:DESCRIBE_PERSON.\n"
+            f"Result: {tool_result}\n\n"
+            f"The user originally said: {user_text}\n\n"
+            "Now respond to the user in CHAT mode: describe them briefly, kindly and "
+            "naturally, using only this note."
         )
 
     # -------- FORGET_PERSON --------

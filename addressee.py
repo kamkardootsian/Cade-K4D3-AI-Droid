@@ -71,6 +71,7 @@ DEFAULTS = {
                "ask_min_face_frac": 0.12, "ask_min_frames": 2, "ask_cooldown_s": 600,
                "disagree_cooldown_s": 300, "voice_match_threshold": 0.5,
                "voice_confident_threshold": 0.6, "voice_very_confident": 0.75,
+               "describe_people": True, "describe_refresh_days": 30,
                "dir": "people"},
     "log": {"path": "logs/addressee.jsonl", "max_mb": 5, "log_text": True},
 }

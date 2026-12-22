@@ -395,19 +395,29 @@ about them.
   talking to him. General facts (the house, projects) are shared as before.
 - **Getting better**: when he's sure who someone is, he quietly saves new
   angles and lighting of their face (up to 20 per person).
+- **Describing people**: he keeps a one-line note of what each person looks
+  like ("short dark hair, glasses; last seen today wearing a grey hoodie"),
+  so you can ask "what does Maya look like?" or "what do I look like?". The
+  note is made after someone introduces themselves, when you ask him to look
+  at you, and refreshed monthly when he recognises them.
 - **Forgetting**: "Cade, forget my face" (or "forget Maya") deletes their
-  face file and everything he remembered about them.
+  face file, appearance note and everything he remembered about them.
 
 **Privacy.** Faces are stored only on the Pi, as "face fingerprints" (128
 numbers per sample, no photos) in `people/<name>.json`, which is git-ignored
-and never uploaded. Recognition runs on the Pi; only names (and the facts
-you asked him to remember) go to OpenAI, never images or fingerprints.
+and never uploaded. Recognition runs on the Pi, and fingerprints never leave
+it. To write appearance notes, a head-and-shoulders crop of that one person
+(never the whole room, never saved to disk) is sent to OpenAI's vision model,
+like when you ask him to look at something. `describe_people = false` in
+`addressee.toml` turns that off; names and remembered facts still go to the
+model as text.
 
-**On the Pi** (stop the service first for `add` and `watch`, they need the
-camera; `list`, `rename` and `forget` work any time):
+**On the Pi** (stop the service first for `add`, `describe` and `watch`,
+they need the camera; `list`, `rename` and `forget` work any time):
 
     venv/bin/python people.py list            # who he knows
-    venv/bin/python people.py add Sean        # save the face in front of the camera
+    venv/bin/python people.py add Sean        # save the face in front of the camera (and describe it)
+    venv/bin/python people.py describe Sean   # update Sean's appearance note
     venv/bin/python people.py watch           # live: who does he see, and scores
     venv/bin/python people.py rename Sean "Sean A"
     venv/bin/python people.py forget Maya     # face file + memories about them

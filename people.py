@@ -14,11 +14,12 @@
 #
 # Settings: [people] in addressee.toml.
 #
-# Command line (stop the service first for "watch" and "add": they need the camera):
+# Command line (stop the service first for "watch", "add" and "describe": they need the camera):
 #     python people.py list
 #     python people.py rename OLD NEW
 #     python people.py forget NAME      (also deletes what Cade remembers about them)
 #     python people.py add NAME         save the face in front of the camera
+#     python people.py describe NAME    update their appearance note (they face the camera)
 #     python people.py watch            live: who does the camera see?
 
 from __future__ import annotations
@@ -449,10 +450,111 @@ def identify_now() -> Optional[dict]:
     embs = (face["people"][0]["embs"] if sp.get("id") and face["people"]
             else (face["unknown"] or {}).get("embs", []))
     set_current(sp, embs)
+    if sp.get("id") and sp.get("confidence") == "high":
+        describe_in_background(sp["id"])
     return sp
 
 
-def introduce(name: str) -> str:
+# ---------------------------------------------------------------------------
+# What people look like (a short written note, so Cade can describe them)
+# ---------------------------------------------------------------------------
+#
+# Face fingerprints can't be turned back into a description, so when someone
+# is clearly in front of the camera, a head-and-shoulders crop (never the
+# whole room, never saved) goes to the vision model for a one-line note:
+#     "appearance": {"looks": "...", "wearing": "...", "updated": "2026-12-22"}
+# Taken after an introduction, when asked (DESCRIBE_PERSON), and refreshed
+# every describe_refresh_days when someone is recognised. describe_people =
+# false in addressee.toml turns this off.
+
+_describing: set = set()
+_describe_tried: dict = {}      # pid -> time of last attempt
+
+
+def appearance_text(pid: str, with_wearing: bool = True) -> str:
+    rec = db().people.get(pid)
+    ap = (rec or {}).get("appearance") or {}
+    if not ap.get("looks"):
+        return ""
+    text = ap["looks"].rstrip(". ")
+    if with_wearing and ap.get("wearing"):
+        when = ""
+        try:
+            d = datetime.fromisoformat(ap["updated"]).date()
+            when = " today" if d == datetime.now().date() else f" on {d.strftime('%d %b')}"
+        except Exception:
+            pass
+        text += f"; last seen{when} wearing {ap['wearing'].rstrip('. ')}"
+    return text + "."
+
+
+def describe_now(pid: str) -> Optional[str]:
+    """
+    Look at the person in front of the camera and, if it is `pid`, save a
+    fresh appearance note. Returns the note, or None.
+    """
+    c = _cfg()
+    if not c.get("describe_people", True) or not enabled():
+        return None
+    d = db()
+    if pid not in d.people:
+        return None
+    jpeg, face = TRACKER.capture_crop(1.0, 3)
+    if not jpeg or face is None:
+        print(f"[people] Couldn't see {d.name(pid)} clearly enough to describe them.")
+        return None
+    if d.score(face.emb, pid) < float(c.get("match_threshold", 0.40)):
+        print(f"[people] The face in front of me isn't {d.name(pid)}'s; not describing.")
+        return None
+    import vision_backend
+    note = vision_backend.describe_person(jpeg)
+    if not note.get("looks"):
+        print(f"[people] The picture of {d.name(pid)} was too unclear to describe.")
+        return None
+    with d.lock:
+        rec = d.people.get(pid)
+        if not rec:
+            return None
+        rec["appearance"] = {"looks": note["looks"], "wearing": note.get("wearing", ""),
+                             "updated": datetime.now().isoformat(timespec="seconds")}
+        d.save(pid)
+    print(f"[people] Described {d.name(pid)}: {note['looks']} (wearing {note.get('wearing')})")
+    return appearance_text(pid)
+
+
+def describe_in_background(pid: str, force: bool = False) -> None:
+    """describe_now() on a thread, if their note is missing or old (or force)."""
+    c = _cfg()
+    if not pid or not c.get("describe_people", True) or not enabled():
+        return
+    rec = db().people.get(pid)
+    if not rec or pid in _describing:
+        return
+    if not force:
+        ap = rec.get("appearance") or {}
+        try:
+            age_days = (datetime.now() - datetime.fromisoformat(ap["updated"])).days
+        except Exception:
+            age_days = None
+        if ap.get("looks") and age_days is not None and \
+                age_days < float(c.get("describe_refresh_days", 30)):
+            return
+        if time.time() - _describe_tried.get(pid, 0) < 3600:
+            return                   # tried within the hour (e.g. too dark)
+    _describe_tried[pid] = time.time()
+    _describing.add(pid)
+
+    def go():
+        try:
+            describe_now(pid)
+        except Exception as e:
+            print(f"[people] Couldn't describe {db().name(pid)}: {e}")
+        finally:
+            _describing.discard(pid)
+    threading.Thread(target=go, daemon=True).start()
+
+
+def introduce(name: str, describe: bool = True) -> str:
     """
     Save the face of whoever is talking under `name` (INTRODUCE action).
     Returns a sentence describing what happened, for the model.
@@ -480,6 +582,8 @@ def introduce(name: str) -> str:
             d.save(existing["id"])
             set_current({"name": existing["name"], "id": existing["id"], "confidence": "high",
                          "source": "face"}, embs)
+            if describe:
+                describe_in_background(existing["id"])
             return (f"Updated {existing['name']}'s face ({n} new samples); I'll recognise "
                     "them better now.")
         return (f"This face doesn't look like the {existing['name']} I already know, so I "
@@ -493,6 +597,8 @@ def introduce(name: str) -> str:
     set_current({"name": rec["name"], "id": rec["id"], "confidence": "high",
                  "source": "face"}, embs)
     print(f"[people] New person: {rec['name']} ({len(rec['face'])} face samples).")
+    if describe:
+        describe_in_background(rec["id"], force=True)   # note what they look like
     return f"Saved {rec['name']}'s face. I'll recognise them from now on."
 
 
@@ -530,6 +636,8 @@ def _main(argv) -> None:
         for rec in sorted(d.people.values(), key=lambda r: r.get("name", "")):
             print(f"  {rec['name']:<20} id={rec['id']:<15} face samples={len(rec['face']):<3} "
                   f"voice samples={len(rec.get('voice', [])):<3} last seen {rec.get('last_seen', '?')}")
+            looks = appearance_text(rec["id"])
+            print(f"  {'':<20} {looks or '(no description yet)'}")
     elif cmd == "rename" and len(argv) >= 3:
         rec = d.by_name(argv[1])
         if not rec:
@@ -550,7 +658,7 @@ def _main(argv) -> None:
         except Exception as e:
             msg += f" (Couldn't check memory/long_term.json: {e})"
         print(msg)
-    elif cmd in ("watch", "add"):
+    elif cmd in ("watch", "add", "describe"):
         global TRACKER
         import vision_backend
         from face_tracker import FaceTracker
@@ -558,12 +666,19 @@ def _main(argv) -> None:
         TRACKER = FaceTracker()
         if not enabled():
             raise SystemExit("Face recognition isn't available.")
-        if cmd == "add":
+        if cmd in ("add", "describe"):
             if len(argv) < 2:
-                raise SystemExit("usage: python people.py add NAME")
+                raise SystemExit(f"usage: python people.py {cmd} NAME")
+            name = " ".join(argv[1:])
             print("Look at the camera...")
             time.sleep(1.0)
-            print(introduce(" ".join(argv[1:])))
+            if cmd == "add":
+                print(introduce(name, describe=False))
+            rec = d.by_name(name)
+            if rec and _cfg().get("describe_people", True):
+                print(describe_now(rec["id"]) or "No description saved.")
+            elif not rec:
+                print(f"No one called {name}.")
             return
         TRACKER.resume()
         print("Watching (Ctrl+C to stop)...")
@@ -579,7 +694,8 @@ def _main(argv) -> None:
         except KeyboardInterrupt:
             pass
     else:
-        print("usage: python people.py list | add NAME | rename OLD NEW | forget NAME | watch")
+        print("usage: python people.py list | add NAME | describe NAME | rename OLD NEW | "
+              "forget NAME | watch")
 
 
 if __name__ == "__main__":

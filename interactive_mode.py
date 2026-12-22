@@ -617,6 +617,7 @@ class Session:
                     and (sp.get("score") or 0) >= float(pc.get("learn_threshold", 0.6))):
                 try:
                     people.db().learn(sp["id"], embs)
+                    people.describe_in_background(sp["id"])   # only if missing or old
                 except Exception as e:
                     print(f"[people] Couldn't learn: {e}")
         elif sp.get("unknown_face") and seen.get("unknown"):

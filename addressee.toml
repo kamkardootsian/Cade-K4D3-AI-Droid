@@ -105,6 +105,11 @@ ask_min_face_frac = 0.12        # only ask faces at least this big (not the TV)
 ask_min_frames = 2              # seen clearly at least this many times while speaking
 ask_cooldown_s = 600            # don't ask the same face again within this
 disagree_cooldown_s = 300       # face/voice disagreement question at most this often
+# Appearance notes, so Cade can describe people: a head-and-shoulders photo
+# of the person (never the whole room, never saved) goes to the vision model
+# after they introduce themselves, when asked, and every describe_refresh_days.
+describe_people = true
+describe_refresh_days = 30
 # Voice recognition (step 2, not built yet): thresholds for voice matches
 voice_match_threshold = 0.5
 voice_confident_threshold = 0.6

@@ -346,14 +346,17 @@ def _people_note() -> str:
         if not people.enabled():
             return ""
         d = people.db()
-        names = sorted(d.name(pid) for pid in d.ids())
+        known = sorted((d.name(pid), people.appearance_text(pid)) for pid in d.ids())
     except Exception:
         return ""
-    if not names:
+    if not known:
         return ("\n\nYou can recognise people by face, but you don't know anyone's face "
                 "yet.")
-    return ("\n\nPeople you know by face: " + ", ".join(names) + ". What you remember "
-            "about one of them is shown when they're talking to you.")
+    lines = ["\n\nPeople you know by face (what they look like, from your own notes):"]
+    for i, (name, looks) in enumerate(known):
+        lines.append(f"- {name}" + (f": {looks}" if looks and i < 12 else ""))
+    lines.append("What you remember about one of them is shown when they're talking to you.")
+    return "\n".join(lines)
 
 
 def new_history() -> History:
@@ -397,7 +400,7 @@ def new_history() -> History:
 # while it is still streaming in.
 
 INTERACTIVE_TOOLS = ["SEE", "REMEMBER", "FORGET", "VOLUME", "CHECK_CODE", "TIME", "WEB_SEARCH",
-                     "INTRODUCE", "FORGET_PERSON"]
+                     "INTRODUCE", "FORGET_PERSON", "DESCRIBE_PERSON"]
 
 INTERACTIVE_SCHEMA = {
     "type": "json_schema",
