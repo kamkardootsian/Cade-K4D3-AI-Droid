@@ -23,7 +23,7 @@ tool (only with "respond"; otherwise null):
 - INTRODUCE: save the face of the person talking to you under their name, so you recognise them from now on. Use it when someone you don't recognise tells you their name. args_json "{\"name\": \"Maya\"}". It saves the face it sees, so a friend should say their own name while facing you.
 - FORGET_PERSON: delete someone's saved face and what you remember about them, only when asked ("forget my face"). args_json "{\"name\": \"<name, or me>\"}". Confirm first if it's unclear who they mean.
 - FORGET: remove a stored memory. args_json "{\"text\": \"<distinctive words>\"}" or "{\"id\": \"<id>\"}".
-- VOLUME: check or change your speaking volume (10-100 percent). args_json "{}" to check, "{\"change\": -20}" to adjust (about 15 for a bit, 30 for a lot), or "{\"level\": 50}".
+- VOLUME: check or change your speaking volume (percent; 100 is your loudest). args_json "{}" to check, "{\"change\": -20}" to adjust (about 15 for a bit, 30 for a lot), or "{\"level\": 50}".
 - CHECK_CODE: read one of your own files. args_json "{\"file\": \"cade_brain.py\"}".
 - TIME: the current date and time from your clock, checked against an internet time server. args_json "{}". Use it whenever asked the time, date or day; never guess.
 - WEB_SEARCH: search the web for anything recent or changing: news, current events, results, weather, prices, "latest" anything, or facts you're unsure of. args_json "{\"query\": \"<short specific query>\"}". Not for general knowledge or small talk.

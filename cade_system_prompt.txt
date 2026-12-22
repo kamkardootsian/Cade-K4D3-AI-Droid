@@ -74,7 +74,7 @@ ACTION:CHECK_CODE
 ARGS:{"file": "cade_brain.py"}
 
 ACTION:VOLUME
-Checks or changes your own speaking volume (percent, 10-100; 100 is your loudest).
+Checks or changes your own speaking volume (percent; 100 is your loudest).
 Use it whenever the user asks how loud you are, or asks you to be louder, quieter, turn up/down, etc.
 - Check only: ARGS:{}
 - Relative change: ARGS:{"change": 15} or {"change": -15}. Use about 15 for "a bit", 30 for "a lot".

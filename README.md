@@ -462,10 +462,20 @@ to 60" and so on. The model uses `ACTION:VOLUME`:
 - `{"change": -15}` adjusts it.
 - `{"level": 50}` or `{"level": "max"}` sets it.
 
-The level (10-100%) scales Cade's own audio before it reaches the speaker, so
-100% is the hardware level set in `start_cade.sh` and Cade can't go louder
-than that. It's saved in `cade_settings.json` (git-ignored) and survives
-restarts. The startup chime isn't affected.
+With echo cancellation on (the normal setup), the level (20-100%) is the
+Pi's actual speaker volume: the same setting as the desktop volume control,
+so the two always agree and Cade can turn himself all the way up. PipeWire
+remembers it across restarts. On startup, any other volume stages between
+Cade and the speaker (the echo-cancel speaker's volume, an older Cade volume
+setting) are merged into that one setting, keeping the same loudness, and
+the log says so:
+
+    [volume] Speaker volume 63% (controls the Pi's speaker: alsa_output...)
+
+Without echo cancellation, the level (10-100%) scales Cade's own audio
+instead, so 100% is the hardware level set in `start_cade.sh`. It's saved in
+`cade_settings.json` (git-ignored). `CADE_SYSTEM_VOLUME=0` in `.env` forces
+this older behaviour.
 
 ## Models (updated December 2026)
 

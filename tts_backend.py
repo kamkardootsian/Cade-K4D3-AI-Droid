@@ -171,58 +171,195 @@ def _synth_stream(text: str) -> tuple[Iterator[bytes], int]:
 
 # ---------- VOLUME ----------
 #
-# Cade's own volume, 0-100, applied to every sample sent to the speaker
-# (speech, fillers, cached phrases). 100 = the hardware level set in
-# start_cade.sh, so it can only go *down* from there. Saved to
-# cade_settings.json so it survives restarts. Barge-in stays correct
-# because its echo estimate uses the scaled level.
+# Cade's volume, 0-100.
+#
+# With echo cancellation (Cade plays through PipeWire), this is the Pi's real
+# speaker volume: the same setting as the desktop volume control, so asking
+# Cade to be louder actually makes him louder. On startup, any other volume
+# stages in his path (the echo-cancel speaker, its link to the hardware, and
+# an older saved software volume) are folded into that one setting without
+# changing how loud he is, so there is only one knob.
+#
+# Without echo cancellation (aplay straight to the sound card), it is a
+# software volume applied to every sample: 100 = the hardware level set in
+# start_cade.sh, so it can only go down from there. Saved to
+# cade_settings.json.
 
 SETTINGS_FILE = Path(__file__).resolve().parent / "cade_settings.json"
-VOLUME_MIN = 10       # never fully mute: you still need to hear "louder?"
 VOLUME_MAX = 100
 _volume_lock = threading.Lock()
 
 
-def _load_volume() -> int:
+def _read_settings() -> dict:
+    import json
     try:
-        import json
-        v = int(json.loads(SETTINGS_FILE.read_text()).get("volume", VOLUME_MAX))
-        return max(VOLUME_MIN, min(VOLUME_MAX, v))
+        return json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}
+    except Exception:
+        return {}
+
+
+def _save_setting(key: str, value) -> None:
+    import json
+    data = _read_settings()
+    data[key] = value
+    try:
+        SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+    except Exception as e:
+        print(f"[volume] Couldn't save setting: {e}")
+
+
+def _load_soft_volume() -> int:
+    try:
+        return max(10, min(VOLUME_MAX, int(_read_settings().get("volume", VOLUME_MAX))))
     except Exception:
         return VOLUME_MAX
 
 
-_volume = _load_volume()
+# -- the Pi's speaker volume (PipeWire, via pactl) --
+
+def _pactl(*args) -> str | None:
+    try:
+        r = subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=3)
+        return r.stdout if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _first_pct(text: str | None) -> int | None:
+    import re
+    m = re.search(r"(\d+)%", text or "")
+    return int(m.group(1)) if m else None
+
+
+def _sink_pct(sink: str) -> int | None:
+    return _first_pct(_pactl("get-sink-volume", sink))
+
+
+def _set_sink_pct(sink: str, pct: int) -> bool:
+    return _pactl("set-sink-volume", sink, f"{int(pct)}%") is not None
+
+
+def _stream_pct(node_name: str):
+    """(sink-input index, volume %) of the PipeWire stream with this node.name."""
+    out = _pactl("list", "sink-inputs") or ""
+    for block in out.split("\n\n"):
+        if f'node.name = "{node_name}"' not in block:
+            continue
+        idx = vol = None
+        for line in block.splitlines():
+            line = line.strip()
+            if line.startswith("Sink Input #"):
+                idx = line.split("#", 1)[1].strip()
+            elif line.startswith("Volume:") and vol is None:
+                vol = _first_pct(line)
+        return idx, vol
+    return None, None
+
+
+def _find_system_sink() -> str | None:
+    """The real speaker behind the echo-cancel sink, if Cade plays through PipeWire."""
+    if os.environ.get("CADE_SYSTEM_VOLUME", "1") == "0":
+        return None
+    try:
+        from audio_config import USE_PACAT, _aec_targets
+    except Exception:
+        return None
+    if not USE_PACAT:
+        return None
+    sink = _aec_targets()[1]
+    if not sink or _sink_pct(sink) is None:
+        return None
+    return sink
+
+
+def _fold_volumes(sink: str, soft: int) -> int:
+    """
+    Make the hardware speaker the only volume stage, keeping the loudness.
+    pactl percentages are on a cubic scale, so stages multiply simply:
+    a% x b% x c% = (a*b*c/10000)%. The old software volume was a squared
+    scale, i.e. (v/100)^(2/3) on pactl's scale.
+    """
+    from audio_config import AEC_SINK
+    a = _sink_pct(AEC_SINK) or 100
+    idx, b = _stream_pct("cade-aec-playback")
+    b = b or 100
+    c = _sink_pct(sink) or 100
+    soft_f = (soft / 100.0) ** (2.0 / 3.0)
+    if a == 100 and b == 100 and soft >= VOLUME_MAX:
+        return c
+    eff = int(round(c * (a / 100.0) * (b / 100.0) * soft_f))
+    eff = max(1, min(c, eff))
+    print(f"[volume] Merging volume settings into the speaker volume: "
+          f"echo-cancel speaker {a}%, link {b}%, speaker {c}%, old Cade volume {soft}% "
+          f"-> speaker {eff}%")
+    _set_sink_pct(sink, eff)          # lower the real speaker first...
+    if a != 100:
+        _set_sink_pct(AEC_SINK, 100)  # ...then open up the stages before it
+    if idx is not None and b != 100:
+        _pactl("set-sink-input-volume", idx, "100%")
+    if soft < VOLUME_MAX:
+        _save_setting("volume", VOLUME_MAX)
+    return eff
+
+
+SYSTEM_SINK = _find_system_sink()
+if SYSTEM_SINK:
+    VOLUME_MIN = 20       # pactl's scale: 20% is already very quiet
+    try:
+        _volume = _fold_volumes(SYSTEM_SINK, _load_soft_volume())
+    except Exception as e:
+        print(f"[volume] Couldn't tidy up volume settings: {e}")
+        _volume = _sink_pct(SYSTEM_SINK) or VOLUME_MAX
+    _soft = VOLUME_MAX
+    _volume_at_start = max(1, _volume)
+    print(f"[volume] Speaker volume {_volume}% (controls the Pi's speaker: {SYSTEM_SINK})")
+else:
+    VOLUME_MIN = 10       # never fully mute: you still need to hear "louder?"
+    _soft = _volume = _load_soft_volume()
+    _volume_at_start = None
 
 
 def get_volume() -> int:
+    """Current volume. With PipeWire, read live (the desktop slider may have moved it)."""
+    global _volume
+    if SYSTEM_SINK:
+        v = _sink_pct(SYSTEM_SINK)
+        if v is not None:
+            _volume = v
     return _volume
 
 
 def set_volume(percent) -> int:
     """Clamp, apply immediately (even mid-sentence) and save. Returns the new level."""
-    global _volume
-    import json
+    global _volume, _soft
     v = max(VOLUME_MIN, min(VOLUME_MAX, int(round(float(percent)))))
     with _volume_lock:
-        _volume = v
-        try:
-            data = json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}
-        except Exception:
-            data = {}
-        data["volume"] = v
-        try:
-            SETTINGS_FILE.write_text(json.dumps(data, indent=2))
-        except Exception as e:
-            print(f"[volume] Couldn't save setting: {e}")
-    print(f"[volume] Set to {v}%")
-    return v
+        if SYSTEM_SINK:
+            if not _set_sink_pct(SYSTEM_SINK, v):
+                print("[volume] Couldn't change the speaker volume.")
+                return get_volume()
+            _volume = _sink_pct(SYSTEM_SINK) or v
+        else:
+            _volume = _soft = v
+            _save_setting("volume", v)
+    print(f"[volume] Set to {_volume}%")
+    return _volume
 
 
 def volume_gain() -> float:
+    """Gain applied to Cade's samples (software volume; 1.0 when the Pi's volume is used)."""
     # Loudness isn't linear: squaring makes 50% sound about "half as loud"
     # (-12 dB) rather than barely quieter.
-    return (_volume / 100.0) ** 2
+    return (_soft / 100.0) ** 2
+
+
+def echo_scale() -> float:
+    """How loud Cade's output is relative to full volume, for the barge-in echo estimate."""
+    if SYSTEM_SINK:
+        # Relative to the volume at startup, which the echo estimate starts
+        # out calibrated for (pactl's scale is cubic)
+        return (_volume / float(_volume_at_start or 100)) ** 3
+    return volume_gain()
 
 
 def _apply_volume(data: bytes) -> bytes:
@@ -448,7 +585,7 @@ class SpeechStream:
 
             dur = len(item) / (2 * rate)  # type: ignore[arg-type]
             with self._ref_lock:
-                self._ref.append((clock0 + written_s + ALSA_DELAY_S, _pcm_rms(item) * volume_gain()))  # type: ignore[arg-type]
+                self._ref.append((clock0 + written_s + ALSA_DELAY_S, _pcm_rms(item) * echo_scale()))  # type: ignore[arg-type]
             if not self._player.write(item):  # type: ignore[arg-type]
                 break
             written_s += dur
