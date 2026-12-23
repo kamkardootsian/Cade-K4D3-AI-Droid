@@ -740,6 +740,10 @@ class Session:
                 self.eye.standby()
             self.speak_cached(cb.STANDBY_REPLY)
             return "standby"
+        if addressee.is_focus_command(text):
+            self._log(utt, None, "command:focus")
+            _save_memories(self.history)
+            return "classic"
         if addressee.is_interactive_command(text):
             self._log(utt, None, "command:interactive")
             self.speak_cached(ALREADY_INTERACTIVE_REPLY)
@@ -841,5 +845,5 @@ class Session:
 
 
 def run(eye=None, tracker=None) -> str:
-    """Interactive mode until 'standby mode' / 'freeze all functions'."""
+    """Interactive mode until 'standby mode', 'focus mode' or 'freeze all functions'."""
     return Session(eye=eye, tracker=tracker).run()

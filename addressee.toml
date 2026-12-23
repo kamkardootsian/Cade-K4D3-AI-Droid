@@ -6,17 +6,27 @@
 
 # ---------------------------------------------------------------------------
 [modes]
-# What Cade boots into: "standby" (wait for a wake phrase), "classic" or
+# What Cade boots into: "standby" (wait for a mode command), "classic" or
 # "interactive".
 start_mode = "standby"
 # false = the "interactive mode" command is ignored (classic only).
 interactive_enabled = true
+# true = "Hey K4" also starts classic mode (as well as "focus mode"). Off by
+# default: "Hey K4"-like sounds come up a lot more often than "focus mode".
+hey_k4_starts_classic = false
+# Speech recognition in standby and frozen: "local" = free local Whisper,
+# asking the cloud model only to double-check what sounds like a command;
+# "cloud" = the cloud model for everything (more accurate, more API calls).
+standby_stt = "local"
 # After "freeze all functions" + "wake up": return to the mode he was in
 # ("previous") or always to "standby".
 unfreeze_to = "previous"
 
 # ---------------------------------------------------------------------------
 [phrases]
+# Starts classic mode ("focus mode", or "Focus mode, K4, what time is it?").
+# His name is optional.
+focus = ["focus mode"]
 # Said together with his name (in any order), e.g. "Interactive mode, K4",
 # "Cade, interactive mode".
 interactive = ["interactive mode"]

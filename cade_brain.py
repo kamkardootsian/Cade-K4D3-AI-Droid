@@ -1378,7 +1378,7 @@ def cade_loop() -> None:
                 mode = interactive_mode.run(eye, tracker)
             elif mode == "frozen":
                 mode = frozen_loop(eye, previous)
-                greet = False
+                greet = mode != "classic"   # "Functions restored." is enough
             else:
                 mode = "standby"
             if mode == "standby":
@@ -1394,10 +1394,11 @@ def cade_loop() -> None:
 
 # --------- MODES ---------
 #
-#   standby      only listens for "Hey K4" (-> classic), "Interactive mode, K4"
-#                (-> interactive) and "Freeze all functions". No ChatGPT.
-#   classic      the original behaviour: a conversation started with "Hey K4",
-#                ended with "standby mode" / "goodbye".
+#   standby      only listens for "focus mode" (-> classic), "Interactive mode,
+#                K4" (-> interactive) and "Freeze all functions". No ChatGPT,
+#                and local Whisper (cloud only to double-check a likely command).
+#   classic      the original behaviour: a conversation started with "focus
+#                mode", ended with "standby mode" / "goodbye".
 #   interactive  listens to the room and decides itself (interactive_mode.py).
 #   frozen       deaf to everything except "Hey K4, wake up" (debugging).
 
@@ -1415,15 +1416,47 @@ def _save_memories_bg(history) -> None:
     threading.Thread(target=_go, daemon=True).start()
 
 
+_COMMAND_HINTS = ("focus", "interactive", "freeze", "wake", "mode", "functions")
+
+
+def sounds_like_command(text: str) -> bool:
+    """
+    Cheap check on a local-Whisper transcript in standby/frozen: could this be
+    a mode command? Only then is the cloud model asked to double-check it.
+    Leans towards yes: a miss means a command ignored, a false yes costs one
+    transcription.
+    """
+    words = normalize(text).split()
+    if not words:
+        return False
+    if addressee.name_match(text)[0] is not None:
+        return True
+    if addressee.CFG["modes"].get("hey_k4_starts_classic") and "hey" in words:
+        return True
+    for w in words:
+        for h in _COMMAND_HINTS:
+            if w == h or (len(w) >= 4 and difflib.SequenceMatcher(None, w, h).ratio() >= 0.75):
+                return True
+    return False
+
+
+def listen_standby() -> str:
+    """Listen in standby/frozen: local Whisper unless the config asks for the cloud."""
+    if addressee.CFG["modes"].get("standby_stt", "local") == "cloud":
+        return listen_and_transcribe_auto()
+    return voice_recognizer.listen_for_command(sounds_like_command)
+
+
 def standby_loop(eye):
-    """Wait for a wake phrase. Returns (next_mode, utterance)."""
+    """Wait for a mode command. Returns (next_mode, utterance for classic)."""
     interactive_ok = addressee.CFG["modes"].get("interactive_enabled", True)
+    hey_k4 = addressee.CFG["modes"].get("hey_k4_starts_classic", False)
     while True:
-        print("\n[STATE] IDLE waiting for wake word...")
+        print("\n[STATE] IDLE: say \"focus mode\" or \"interactive mode, K4\"...")
         if eye:
             eye.idle()
 
-        utterance = listen_and_transcribe_auto()
+        utterance = listen_standby()
         if not utterance:
             continue
 
@@ -1439,11 +1472,14 @@ def standby_loop(eye):
             speak_cached(interactive_mode.INTERACTIVE_REPLY)
             return "interactive", None
 
-        if not has_wake_word(utterance):
-            print("[wake] No wake word detected (ignoring).")
-            continue
+        if addressee.is_focus_command(utterance):
+            print("[wake] Focus mode requested.")
+            return "classic", addressee.text_after_focus(utterance)
 
-        return "classic", utterance
+        if hey_k4 and has_wake_word(utterance):
+            return "classic", strip_wake_word(utterance)
+
+        print("[wake] Not a mode command (ignoring).")
 
 
 def frozen_loop(eye, previous: str) -> str:
@@ -1458,7 +1494,7 @@ def frozen_loop(eye, previous: str) -> str:
     if target not in ("standby", "classic", "interactive"):
         target = "standby"
     while True:
-        utterance = listen_and_transcribe_auto()
+        utterance = listen_standby()
         if utterance and addressee.is_wake_up_command(utterance):
             print(f"[FROZEN] Wake-up heard; back to {target}.")
             if eye:
@@ -1473,19 +1509,20 @@ def frozen_loop(eye, previous: str) -> str:
 
 def run_classic(eye, utterance: str, greet: bool = True) -> str:
     """
-    The original "Hey K4" conversation, started by `utterance` (normally it
-    contains the wake word). Returns the next mode. greet=False skips "I'm
-    here..." (e.g. right after "Functions restored.").
+    A back-and-forth conversation ("focus mode"), started by `utterance`:
+    whatever was asked along with the command (wake words already removed),
+    or "" to greet and listen. Returns the next mode. greet=False skips
+    "I'm here..." (e.g. right after "Functions restored.").
     """
     if eye:
         eye.wake_flash()
  
-    command = strip_wake_word(utterance)
-    print(f"[wake] Wake word detected. Initial command after strip: {command!r}")
+    command = utterance.strip()
+    print(f"[wake] Classic mode. Asked along with it: {command!r}")
  
     history = new_history()
 
-    # Face recognition: a quick look at who said "Hey K4" (in the background,
+    # Face recognition: a quick look at who started this (in the background,
     # so it never delays the reply by more than a moment)
     who = {"sp": None, "thread": None}
     if people.enabled():

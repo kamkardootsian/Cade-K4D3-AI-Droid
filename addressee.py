@@ -43,9 +43,11 @@ CONFIG_PATH = Path(os.environ.get("CADE_ADDRESSEE_CONFIG", ROOT / "addressee.tom
 
 # Used if addressee.toml is missing or lacks a key (same values as the file).
 DEFAULTS = {
-    "modes": {"start_mode": "standby", "interactive_enabled": True, "unfreeze_to": "previous"},
+    "modes": {"start_mode": "standby", "interactive_enabled": True, "unfreeze_to": "previous",
+              "hey_k4_starts_classic": False, "standby_stt": "local"},
     "phrases": {
         "interactive": ["interactive mode"],
+        "focus": ["focus mode"],
         "freeze": ["freeze all functions", "freeze all function", "freeze functions"],
         "wake_up": ["wake up"],
         "standby_explicit": ["standby mode", "stand by mode"],
@@ -150,6 +152,44 @@ def is_interactive_command(text: str, cfg: dict = None) -> bool:
     """'Interactive mode, K4' / 'Cade, interactive mode'."""
     cfg = cfg or CFG
     return _phrase_with_name(text, cfg["phrases"]["interactive"], cfg)
+
+
+def is_focus_command(text: str, cfg: dict = None) -> bool:
+    """'Focus mode' (his name optional): starts a classic conversation."""
+    cfg = cfg or CFG
+    norm = normalize(text)
+    return any(_has_phrase(norm, p) for p in cfg["phrases"].get("focus", []))
+
+
+def text_after_focus(text: str, cfg: dict = None) -> str:
+    """'Focus mode, K4, what's the time?' -> "what's the time?" ("" if nothing asked)."""
+    cfg = cfg or CFG
+    # Words with their positions in the original text, so the question keeps
+    # its own wording and punctuation
+    toks = [(m.start(), m.end(), normalize(m.group())) for m in re.finditer(r"[\w'’-]+", text)]
+    toks = [t for t in toks if t[2]]
+    norms = [t[2] for t in toks]
+    names = {normalize(n) for n in cfg["names"]["strong"] + cfg["names"]["near"]}
+    for p in cfg["phrases"].get("focus", []):
+        pw = normalize(p).split()
+        for i in range(len(norms) - len(pw) + 1):
+            if pw and norms[i:i + len(pw)] == pw:
+                j = i + len(pw)
+                while j < len(toks) and (toks[j][2] in names | {"hey", "hi", "ok", "okay"}):
+                    j += 1
+                rest = [t[2] for t in toks[j:]]
+                if set(rest) <= {"please", "thanks", "thank", "you", "now"}:
+                    return ""       # nothing asked: he'll greet instead
+                return text[toks[j][0]:].strip()
+    return text.strip()
+
+
+def command_phrases(cfg: dict = None) -> list:
+    """Every mode-command phrase (for spotting likely commands cheaply)."""
+    cfg = cfg or CFG
+    ph = cfg["phrases"]
+    return (ph.get("focus", []) + ph.get("interactive", []) + ph.get("freeze", [])
+            + ph.get("wake_up", []))
 
 
 def is_wake_up_command(text: str, cfg: dict = None) -> bool:

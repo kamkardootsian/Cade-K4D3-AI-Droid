@@ -180,7 +180,7 @@ journalctl --user-unit=cade.service -f
 
 Say:
 
-“Hey Cade…”
+“Focus mode” (or “Focus mode, K4, what's the weather today?”)
 
 Examples:
 
@@ -312,13 +312,24 @@ accepts both Japanese and English, so "speak English" still works.
 
 | Say | From | Goes to |
 |---|---|---|
-| "Hey K4" / "Hey Cade" | standby | **classic**: the original behaviour, a conversation until "standby mode" |
+| "Focus mode" (his name optional) | standby or interactive | **classic**: a back-and-forth conversation until "standby mode" |
 | "Interactive mode, K4" (name anywhere in it) | standby or classic | **interactive** (see below) |
 | "Standby mode" | classic or interactive | **standby**, memories saved |
 | "Freeze all functions" | any | **frozen**: deaf to everything else, eye a tiny dim dot |
 | "Hey K4, wake up" / "Hey Cade, wake up" | frozen | back to the mode it was in |
 
-Standby never calls ChatGPT. The eye shows the mode: dim glow in standby, a
+"Hey K4" no longer starts classic mode: it false-triggered too often. Set
+`hey_k4_starts_classic = true` under `[modes]` in addressee.toml to bring it
+back alongside "focus mode"; the command phrases are under `[phrases]`.
+
+Standby never calls ChatGPT, and listens with the free local Whisper model:
+only when something sounds like a mode command (his name, or a word like
+"focus", "interactive", "freeze", "wake") is the same recording sent to the
+cloud model to double-check it, so the TV and conversations in the room cost
+nothing. Frozen mode works the same way. `standby_stt = "cloud"` under
+`[modes]` uses the cloud model for everything (more accurate, more API calls).
+
+The eye shows the mode: dim glow in standby, a
 smaller brighter glow in interactive mode, a tiny dot when frozen.
 
 ### Interactive mode
@@ -391,7 +402,7 @@ about them.
   said it, e.g. `[Sean] what's for dinner?`, `[unfamiliar person] hi`,
   `[Sean or Maya?] ...` (two people facing him) or `[unseen speaker] ...`.
   With several people he keeps track of who asked what, and asks if he can't
-  tell. In classic mode he takes one quick look when you say "Hey K4".
+  tell. In classic mode he takes one quick look when you say "focus mode".
 - **Per-person memories**: "remember that I love chess" is stored as a fact
   about the person talking, and he's reminded of it only when they're
   talking to him. General facts (the house, projects) are shared as before.

@@ -27,7 +27,7 @@ CLOUD_STT_TIMEOUT = float(os.environ.get("CADE_STT_TIMEOUT", "4"))
 CLOUD_RETRY_AFTER_S = 30.0  # after a failure, stay local this long
 
 # Words the cloud model should expect (helps with the robot's name).
-STT_KEYWORDS = ["Cade", "K4", "K4D3", "Hey Cade", "standby mode"]
+STT_KEYWORDS = ["Cade", "K4", "K4D3", "focus mode", "interactive mode", "standby mode"]
 
 MODEL_NAME = os.environ.get("CADE_WHISPER_MODEL", "tiny")  # local model; "base" is more accurate but ~2x slower
 
@@ -498,11 +498,11 @@ def _transcribe_local(audio: np.ndarray):
         condition_on_previous_text=False,
         initial_prompt=(
         "The robot's name is k4d3, known as k4 or Cade. "
-        "The user is likely to say the word 'Hey Cade', 'Hello Cade', or 'Hey k4' clearly. "
-        "Prefer transcribing similar sounds (like 'cade', 'kade', 'k4', 'k4d3', 'kate') as 'Cade'. "
-        "The robot only responds when it hears its name."
-        )
-)
+        "Commands include 'focus mode', 'interactive mode', 'standby mode' and "
+        "'freeze all functions'. "
+        "Prefer transcribing similar sounds (like 'cade', 'kade', 'k4', 'k4d3', 'kate') as 'Cade'."
+        ),
+    )
 
 
     segments = list(segments)  # generator: materialize so we can reuse it
@@ -719,6 +719,31 @@ class BargeInMonitor:
         audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype="float32")
         print(f"[barge-in] Captured {len(audio) / sr:.2f}s of interruption audio.")
         self.audio = _resample_to_16k(audio, sr, SAMPLE_RATE)
+
+
+def listen_for_command(maybe_command=None) -> str:
+    """
+    Like listen_and_transcribe_auto(), for standby and frozen, where nearly
+    everything heard is ignored: transcribe with local Whisper (free), and
+    only when maybe_command(text) says it sounds like a mode command, ask
+    the cloud model (more accurate) to double-check the same audio.
+    """
+    global LAST_AUDIO
+    audio, text = _record_until_silence(transcribe_fn=lambda a: _transcribe_local(a)[0])
+    LAST_AUDIO = audio if audio.size else None
+    if audio.size == 0:
+        print("[result] Nothing to transcribe.")
+        return ""
+    text = text or ""
+    if (text.strip() and maybe_command is not None and maybe_command(text)
+            and STT_BACKEND == "cloud" and time.time() >= _cloud_down_until):
+        result = _transcribe_cloud(audio)
+        if result is not None:
+            print(f"[stt] Sounds like a command; cloud check: {result[0]!r} "
+                  f"(local Whisper heard {text!r})")
+            text = result[0]
+    print(f"[result] You said: {text!r}")
+    return text
 
 
 def listen_and_transcribe_auto() -> str:
