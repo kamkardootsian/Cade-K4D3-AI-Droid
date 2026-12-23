@@ -255,10 +255,12 @@ Tuning knobs: `TRAILING_SILENCE` / `PRE_ROLL` (voice_recognizer.py), `FIRST_CHUN
 
 🛑 Interrupting Cade (barge-in)
 
-Talk over Cade while it's speaking and it stops mid-sentence, records what you say, and answers that instead. Say just "stop", "wait" or "never mind" and it stops and listens.
+Talk over Cade while it's speaking and it stops, records what you say, and answers that instead. Say just "stop", "wait" or "never mind" and it stops and listens.
+
+He keeps talking while he checks: when the mic picks something up, it's transcribed in the background, and he only stops if it's real words that aren't his own voice coming back (so loud echo at full volume doesn't make him stutter). That means he stops about a second after you start talking rather than instantly.
 
 - There's no hardware echo cancellation, so `BargeInMonitor` (voice_recognizer.py) compares the mic level against the audio Cade is playing, learns the echo gain each turn, and only triggers when the mic is `BARGE_MARGIN`× louder than the expected echo for `BARGE_HOLD_S`.
-- Look for `[barge-in] Interrupted! mic=… echo~… (gain …)` in the logs. If Cade interrupts itself, raise `BARGE_MARGIN` / `BARGE_MIN_RMS`; if it ignores you, lower them. `BARGE_IN_ENABLED = False` turns it off.
+- Look for `[barge-in] Interrupted! mic=… echo~… (gain …)` (something heard) and `Not an interruption: …` (checked and ignored) in the logs. If Cade interrupts itself, raise `BARGE_MARGIN` / `BARGE_MIN_RMS`; if it ignores you, lower them. `BARGE_IN_ENABLED = False` turns it off.
 
 💭 Thinking words
 
