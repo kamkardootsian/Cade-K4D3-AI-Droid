@@ -259,6 +259,10 @@ def wants_to_interrupt(text: str, cade_text: str) -> bool:
         return False
     if is_stop(text):
         return True
+    # Mode commands always work, even mid-sentence ("standby mode", "freeze
+    # all functions"); the main loop then carries them out
+    if addressee.is_explicit_standby(text) or addressee.is_freeze_command(text):
+        return True
     if addressee.CFG["barge_in"].get("interactive_requires_name", True):
         return addressee.name_match(text)[0] is not None
     return True
