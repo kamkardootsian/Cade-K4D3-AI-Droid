@@ -525,11 +525,12 @@ def _transcribe_local(audio: np.ndarray, standby: bool = False):
         return "", -10.0, 1.0
 
     segments = list(segments)  # generator: materialize so we can reuse it
-    looping = [seg for seg in segments if seg.compression_ratio > MAX_COMPRESSION_RATIO]
+    looping = [seg for seg in segments
+               if getattr(seg, "compression_ratio", 0) > MAX_COMPRESSION_RATIO]
     if looping:
         print(f"[whisper] Dropped {len(looping)} repetitive segment(s) "
               f"(Whisper looping, e.g. {looping[0].text[:60].strip()!r}).")
-        segments = [seg for seg in segments if seg.compression_ratio <= MAX_COMPRESSION_RATIO]
+        segments = [seg for seg in segments if seg not in looping]
     dt = time.time() - t0
     print(
         f"[whisper] Done in {dt:.2f}s. "
