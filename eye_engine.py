@@ -135,6 +135,17 @@ class DroidEye:
         """All functions frozen: a tiny dim dot (deaf until 'Hey K4, wake up')."""
         self._draw_eye(brightness=22, scale=0.35)
 
+    def sleeping(self):
+        """Asleep: a closed eye, a thin dim line."""
+        img = Image.new("RGB", (self.width, self.height), (0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        w, h = int(self.radius * 0.9), max(2, int(self.radius * 0.06))
+        for i, gray in enumerate((10, 20, 32)):
+            ww, hh = w - i * 6, h + (2 - i) * 2
+            draw.ellipse((self.cx - ww, self.cy + 20 - hh, self.cx + ww, self.cy + 20 + hh),
+                         fill=(gray, gray, gray))
+        self.disp.ShowImage(img)
+
     def glance_at(self, nx: float, ny: float, brightness=200, scale=0.9):
         """
         Look toward a spot in the camera image. nx, ny run from -1 (left/top)

@@ -31,6 +31,7 @@ from typing import List
 import addressee
 import ai_backend
 import cade_brain as cb
+import sleep_mode
 import people
 import voice_recognizer
 from voice_recognizer import BargeInMonitor, set_stt_language
@@ -783,6 +784,13 @@ class Session:
             self._log(utt, result, "local:english")
             set_stt_language("en")
             self.speak_cached(cb.EN_MODE_REPLY)
+            self._said()
+            return None
+        if tier == "high" and sleep_mode.is_goodnight(text):
+            self._log(utt, result, "command:goodnight")
+            if sleep_mode.bedtime(self.eye, text, speaker=speaker):
+                _save_memories(self.history)
+                return "sleep"
             self._said()
             return None
         if tier == "high" and cb.is_shutdown(text):

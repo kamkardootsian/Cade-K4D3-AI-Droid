@@ -139,3 +139,27 @@ interactive_requires_name = true
 path = "logs/addressee.jsonl"   # one JSON line per utterance (git-ignored)
 max_mb = 5                      # then rotated to addressee.jsonl.1
 log_text = true                 # false = log signals and scores only, not words
+
+# ---------------------------------------------------------------------------
+[sleep]
+# "Goodnight, K4": he asks when to wake up and whether to wake you, then
+# sleeps (deaf except "wake up" with his name). In standby his name has to
+# be in it; in a conversation it doesn't.
+goodnight = ["good night", "goodnight", "night night", "go to sleep", "you can sleep",
+             "time for bed", "time to sleep", "bedtime", "bed time"]
+# While his alarm is going: what stops it (-> good morning, standby) ...
+awake = ["i m awake", "im awake", "i am awake", "i m up", "im up", "i am up",
+         "i m getting up", "good morning", "okay okay", "ok ok", "alright alright",
+         "stop", "shut up", "enough"]
+# ... and what gets you more time ("ten more minutes": that many; else snooze_min)
+snooze = ["more minutes", "snooze", "five more", "ten more", "let me sleep"]
+snooze_min = 10
+# Woken early: the first "wake up" gets a protest; a second within this many
+# seconds gets him up.
+wake_window_s = 300
+# The alarm repeats every alarm_repeat_s until you answer, for at most
+# alarm_give_up_min minutes.
+alarm_repeat_s = 25
+alarm_give_up_min = 15
+# If he was off when the alarm was due, still ring if it's at most this late.
+late_alarm_grace_min = 30

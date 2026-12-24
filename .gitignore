@@ -11,3 +11,7 @@ logs/
 
 # Face fingerprints of people Cade knows (biometric data: never upload)
 people/
+
+# Sleep plan (holds the name of whoever set the alarm)
+sleep_state.json
+sleep_state.tmp

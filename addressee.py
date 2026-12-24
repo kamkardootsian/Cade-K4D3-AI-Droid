@@ -76,6 +76,15 @@ DEFAULTS = {
                "describe_people": True, "describe_refresh_days": 30,
                "dir": "people"},
     "log": {"path": "logs/addressee.jsonl", "max_mb": 5, "log_text": True},
+    "sleep": {"goodnight": ["good night", "goodnight", "night night", "go to sleep",
+                            "you can sleep", "time for bed", "time to sleep", "bedtime",
+                            "bed time"],
+              "awake": ["i m awake", "im awake", "i am awake", "i m up", "im up", "i am up",
+                        "i m getting up", "good morning", "okay okay", "ok ok",
+                        "alright alright", "stop", "shut up", "enough"],
+              "snooze": ["more minutes", "snooze", "five more", "ten more", "let me sleep"],
+              "wake_window_s": 300, "snooze_min": 10, "alarm_repeat_s": 25,
+              "alarm_give_up_min": 15, "late_alarm_grace_min": 30},
 }
 
 

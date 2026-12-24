@@ -317,6 +317,7 @@ accepts both Japanese and English, so "speak English" still works.
 | "Standby mode" | classic or interactive | **standby**, memories saved |
 | "Freeze all functions" | any | **frozen**: deaf to everything else, eye a tiny dim dot |
 | "Hey K4, wake up" / "Hey Cade, wake up" | frozen | back to the mode it was in |
+| "Goodnight, K4" / "go to sleep" (his name needed in standby) | any but frozen | **sleep**: see below |
 
 "Hey K4" no longer starts classic mode: it false-triggered too often. Set
 `hey_k4_starts_classic = true` under `[modes]` in addressee.toml to bring it
@@ -331,6 +332,31 @@ nothing. Frozen mode works the same way. `standby_stt = "cloud"` under
 
 The eye shows the mode: dim glow in standby, a
 smaller brighter glow in interactive mode, a tiny dot when frozen.
+
+### Sleep: "Goodnight, K4"
+
+He asks "What time should I wake up, and would you like me to wake you?"
+and understands answers like "wake me up at 9 tomorrow", "just get up at 8,
+don't wake me" or "sleep until I wake you" (or put it in one go: "Goodnight
+K4, wake me at 7:30"). "Never mind" keeps him up. Then he confirms ("Okay,
+I'll wake you up at 9 AM tomorrow. Goodnight, Sean!") and closes his eye.
+
+- **Asleep** he ignores everything except "wake up" with his name. The first
+  one gets a groggy protest ("It's only 7, I'm still tired"); a second within
+  5 minutes gets him up ("Okay, fine.") into standby, and cancels the alarm.
+- **At the wake-up time**, if you asked to be woken: "Hey, wake up! Wake up,
+  Sean! It's 9 AM." plus snarky lines, repeated until you say "I'm awake" /
+  "I'm up" / "stop" (then a personal good morning and "I'm standing by!").
+  "Five more minutes" / "snooze" gets you that long (10 if no number).
+  Unanswered, he gives up after 15 minutes. Without an alarm he just gets up
+  quietly into standby.
+- He knows who to wake by face recognition when you say goodnight.
+- The plan is saved in `sleep_state.json` (git-ignored), so a restart or
+  power cut doesn't wake him or lose the alarm; an alarm missed by more than
+  30 minutes while he was off doesn't ring.
+- Times are the Pi's local time (`timedatectl` to check its time zone).
+- "Go to sleep" and "you can sleep" now mean this, not standby. Knobs and
+  phrases: `[sleep]` in addressee.toml.
 
 ### Interactive mode
 

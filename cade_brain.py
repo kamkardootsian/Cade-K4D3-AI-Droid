@@ -82,8 +82,6 @@ WAKE_WORDS = [
  
 SHUTDOWN_PHRASES = [
     "shutdown",
-    "go to sleep",
-    "you can sleep",
     "stand by",
     "standby",
     "that'll be all",
@@ -1299,7 +1297,7 @@ def handle_model_reply(history,
 # --------- MAIN CONVERSATION LOOP ---------
  
 def cade_loop() -> None:
-    print("Cade is online. Say its name to wake it up.")
+    print('Cade is online. Say "focus mode" or "interactive mode, K4".')
  
     eye = None
     if DroidEye is not None:
@@ -1347,7 +1345,7 @@ def cade_loop() -> None:
         args=([WAKE_REPLY, STANDBY_REPLY, JA_MODE_REPLY, EN_MODE_REPLY,
                "One moment, let me look.", FREEZE_REPLY, UNFREEZE_REPLY, SEARCH_REPLY,
                CONNECTION_REPLY]
-              + interactive_mode.CACHED_PHRASES + ALL_FILLERS,),
+              + interactive_mode.CACHED_PHRASES + sleep_mode.CACHED_PHRASES + ALL_FILLERS,),
         daemon=True,
     ).start()
  
@@ -1361,6 +1359,9 @@ def cade_loop() -> None:
         mode = "standby"
     if mode == "interactive" and not addressee.CFG["modes"].get("interactive_enabled", True):
         mode = "standby"
+    if sleep_mode.is_asleep():
+        print("[sleep] I was asleep when I stopped; going back to sleep.")
+        mode = "sleep"
     previous = "standby"     # where "wake up" returns to after a freeze
     wake_text = None
     greet = True
@@ -1376,6 +1377,8 @@ def cade_loop() -> None:
             elif mode == "interactive":
                 previous = "interactive"
                 mode = interactive_mode.run(eye, tracker)
+            elif mode == "sleep":
+                mode = sleep_mode.run(eye)
             elif mode == "frozen":
                 mode = frozen_loop(eye, previous)
                 greet = mode != "classic"   # "Functions restored." is enough
@@ -1388,6 +1391,8 @@ def cade_loop() -> None:
             import traceback
             traceback.print_exc()
             print(f"[main] {mode} mode crashed ({e}); going to standby.")
+            if mode == "sleep":
+                sleep_mode.clear_state()
             mode, wake_text = "standby", None
             time.sleep(1)
 
@@ -1401,6 +1406,8 @@ def cade_loop() -> None:
 #                mode", ended with "standby mode" / "goodbye".
 #   interactive  listens to the room and decides itself (interactive_mode.py).
 #   frozen       deaf to everything except "Hey K4, wake up" (debugging).
+#   sleep        "Goodnight, K4": asleep until a wake-up time (with or without
+#                waking you) or two "wake up"s (sleep_mode.py).
 
 def is_freeze_command(text: str) -> bool:
     return addressee.is_freeze_command(text)
@@ -1440,11 +1447,11 @@ def sounds_like_command(text: str) -> bool:
     return False
 
 
-def listen_standby() -> str:
-    """Listen in standby/frozen: local Whisper unless the config asks for the cloud."""
+def listen_standby(max_wait=None) -> str:
+    """Listen in standby/frozen/asleep: local Whisper unless the config asks for the cloud."""
     if addressee.CFG["modes"].get("standby_stt", "local") == "cloud":
-        return listen_and_transcribe_auto()
-    return voice_recognizer.listen_for_command(sounds_like_command)
+        return listen_and_transcribe_auto(max_wait=max_wait)
+    return voice_recognizer.listen_for_command(sounds_like_command, max_wait=max_wait)
 
 
 def standby_loop(eye):
@@ -1471,6 +1478,11 @@ def standby_loop(eye):
                 eye.wake_flash()
             speak_cached(interactive_mode.INTERACTIVE_REPLY)
             return "interactive", None
+
+        if sleep_mode.is_goodnight(utterance, need_name=True):
+            if sleep_mode.bedtime(eye, utterance):
+                return "sleep", None
+            continue
 
         if addressee.is_focus_command(utterance):
             print("[wake] Focus mode requested.")
@@ -1626,6 +1638,12 @@ def run_classic(eye, utterance: str, greet: bool = True) -> str:
             speak_cached(EN_MODE_REPLY)
             continue
  
+        if sleep_mode.is_goodnight(user_utterance):
+            if sleep_mode.bedtime(eye, user_utterance, speaker=who["sp"]):
+                _save_memories_bg(history)
+                return "sleep"
+            continue
+
         if is_shutdown(user_utterance):
             print("Cade: Okay, shutting down. Thank you.")
 
@@ -1663,7 +1681,8 @@ def run_classic(eye, utterance: str, greet: bool = True) -> str:
             eye.listening()
 
 
-import interactive_mode   # last: it uses this module's helpers
+import interactive_mode
+import sleep_mode   # last: it uses this module's helpers
 
 
 if __name__ == "__main__":

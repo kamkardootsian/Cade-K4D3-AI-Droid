@@ -179,7 +179,7 @@ CONTINUE_RATIO = float(os.environ.get("CADE_CONTINUE_RATIO", "0.5"))
 CONTINUE_WINDOW = float(os.environ.get("CADE_CONTINUE_WINDOW", "1.0"))
 
 
-def _record_until_silence(transcribe_fn=None):
+def _record_until_silence(transcribe_fn=None, max_wait=None):
     """
     Listen on the mic and automatically:
     - start when sound passes SILENCE_THRESHOLD
@@ -232,7 +232,7 @@ def _record_until_silence(transcribe_fn=None):
                     if time.time() - speech_t0 > MAX_RECORD_TIME:
                         print("[record] Hit MAX_RECORD_TIME, stopping.")
                         break
-                elif time.time() - start_time > MAX_WAIT_TIME:
+                elif time.time() - start_time > (max_wait or MAX_WAIT_TIME):
                     break
 
                 block, overflowed = stream.read(block_size)
@@ -746,7 +746,7 @@ class BargeInMonitor:
         self.audio = _resample_to_16k(audio, sr, SAMPLE_RATE)
 
 
-def listen_for_command(maybe_command=None) -> str:
+def listen_for_command(maybe_command=None, max_wait=None) -> str:
     """
     Like listen_and_transcribe_auto(), for standby and frozen, where nearly
     everything heard is ignored: transcribe with local Whisper (free), and
@@ -768,7 +768,7 @@ def listen_for_command(maybe_command=None) -> str:
                 return ""
             return _transcribe_local(a, standby=True)[0]
 
-    audio, text = _record_until_silence(transcribe_fn=transcribe_one)
+    audio, text = _record_until_silence(transcribe_fn=transcribe_one, max_wait=max_wait)
     LAST_AUDIO = audio if audio.size else None
     if audio.size == 0:
         print("[result] Nothing to transcribe.")
@@ -785,14 +785,14 @@ def listen_for_command(maybe_command=None) -> str:
     return text
 
 
-def listen_and_transcribe_auto() -> str:
+def listen_and_transcribe_auto(max_wait=None) -> str:
     """
-    - waits for you to start talking
+    - waits for you to start talking (up to max_wait s, default MAX_WAIT_TIME)
     - stops after you pause (and don't carry on)
     - returns transcription string
     """
     global LAST_AUDIO
-    audio, text = _record_until_silence(transcribe_fn=_transcribe_audio)
+    audio, text = _record_until_silence(transcribe_fn=_transcribe_audio, max_wait=max_wait)
     LAST_AUDIO = audio if audio.size else None
     if audio.size == 0:
         print("[result] Nothing to transcribe.")
