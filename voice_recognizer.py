@@ -483,29 +483,53 @@ def transcribe_for_verification(audio: np.ndarray):
 
 # ---------- local STT (faster-whisper) ----------
 
-def _transcribe_local(audio: np.ndarray):
+# Standby only cares about short English commands: cap how much text local
+# Whisper may write, so noise or foreign speech can't keep it busy for long.
+STANDBY_MAX_TOKENS = 48
+# A segment that repeats itself this much is Whisper looping, not speech.
+MAX_COMPRESSION_RATIO = 2.4
+
+_local_lock = threading.Lock()
+_local_latest = 0
+
+
+def _transcribe_local(audio: np.ndarray, standby: bool = False):
+    """
+    No initial prompt: when Whisper can't make out the audio (another
+    language, music, noise) it tends to write the prompt back, over and over.
+    standby=True: detect the language first and skip anything that isn't the
+    language commands are spoken in, and write at most STANDBY_MAX_TOKENS.
+    """
     print("[whisper] Transcribing locally...")
     t0 = time.time()
+    kwargs = dict(beam_size=1, vad_filter=True,
+                  # No temperature-fallback retries: on noisy audio they made
+                  # Whisper take 5-15 s and usually invented text anyway.
+                  temperature=0.0, condition_on_previous_text=False)
+    if standby:
+        kwargs["language"] = None
+        kwargs["max_new_tokens"] = STANDBY_MAX_TOKENS
+    else:
+        kwargs["language"] = CURRENT_STT_LANGUAGE
+    try:
+        segments, info = model.transcribe(audio, **kwargs)
+    except TypeError:               # older faster-whisper: no max_new_tokens
+        kwargs.pop("max_new_tokens", None)
+        segments, info = model.transcribe(audio, **kwargs)
 
-    segments, info = model.transcribe(
-        audio,
-        beam_size=1,
-        language=CURRENT_STT_LANGUAGE,
-        vad_filter=True,
-        # No temperature-fallback retries: on noisy audio they made Whisper
-        # take 5-15 s and usually invented text anyway.
-        temperature=0.0,
-        condition_on_previous_text=False,
-        initial_prompt=(
-        "The robot's name is k4d3, known as k4 or Cade. "
-        "Commands include 'focus mode', 'interactive mode', 'standby mode' and "
-        "'freeze all functions'. "
-        "Prefer transcribing similar sounds (like 'cade', 'kade', 'k4', 'k4d3', 'kate') as 'Cade'."
-        ),
-    )
-
+    if (standby and info.language not in ("en", CURRENT_STT_LANGUAGE)
+            and info.language_probability >= 0.5):
+        # Segments are decoded lazily, so skipping them here saves the work
+        print(f"[whisper] Sounds like {info.language!r} "
+              f"(p={info.language_probability:.2f}), not a command; skipped.")
+        return "", -10.0, 1.0
 
     segments = list(segments)  # generator: materialize so we can reuse it
+    looping = [seg for seg in segments if seg.compression_ratio > MAX_COMPRESSION_RATIO]
+    if looping:
+        print(f"[whisper] Dropped {len(looping)} repetitive segment(s) "
+              f"(Whisper looping, e.g. {looping[0].text[:60].strip()!r}).")
+        segments = [seg for seg in segments if seg.compression_ratio <= MAX_COMPRESSION_RATIO]
     dt = time.time() - t0
     print(
         f"[whisper] Done in {dt:.2f}s. "
@@ -729,7 +753,21 @@ def listen_for_command(maybe_command=None) -> str:
     the cloud model (more accurate) to double-check the same audio.
     """
     global LAST_AUDIO
-    audio, text = _record_until_silence(transcribe_fn=lambda a: _transcribe_local(a)[0])
+
+    def transcribe_one(a):
+        # The recorder starts a transcription at every pause; one that's
+        # replaced by a later one (you kept talking) can't be stopped, so run
+        # them one at a time and skip any that are already out of date,
+        # instead of piling several onto the Pi's CPU at once.
+        global _local_latest
+        _local_latest += 1
+        me = _local_latest
+        with _local_lock:
+            if me != _local_latest:
+                return ""
+            return _transcribe_local(a, standby=True)[0]
+
+    audio, text = _record_until_silence(transcribe_fn=transcribe_one)
     LAST_AUDIO = audio if audio.size else None
     if audio.size == 0:
         print("[result] Nothing to transcribe.")
